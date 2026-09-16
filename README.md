@@ -1,2 +1,4 @@
 # sap-kr
 SAP S/4HANA KR template ABAP repository
+토큰
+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
