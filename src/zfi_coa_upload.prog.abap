@@ -163,9 +163,7 @@ DATA: gt_raw  TYPE tt_raw,
       gt_bdc  TYPE STANDARD TABLE OF bdcdata,
       gt_msg  TYPE STANDARD TABLE OF bdcmsgcoll,
       gv_open TYPE abap_bool.
-DATA: title_b1 TYPE c LENGTH 50, title_b2 TYPE c LENGTH 50,
-      title_b3 TYPE c LENGTH 50, title_b4 TYPE c LENGTH 50,
-      input_note TYPE c LENGTH 79.
+DATA input_note TYPE c LENGTH 79.
 
 *&---------------------------------------------------------------------*
 *& 4. 선택화면
