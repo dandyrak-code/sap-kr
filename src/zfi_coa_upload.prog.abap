@@ -163,34 +163,10 @@ DATA: gt_raw  TYPE tt_raw,
       gt_bdc  TYPE STANDARD TABLE OF bdcdata,
       gt_msg  TYPE STANDARD TABLE OF bdcmsgcoll,
       gv_open TYPE abap_bool.
-DATA input_note TYPE c LENGTH 79.
 
 *&---------------------------------------------------------------------*
 *& 4. 선택화면
 *&---------------------------------------------------------------------*
-DATA: lbl01 TYPE c LENGTH 32,
-      lbl02 TYPE c LENGTH 32,
-      lbl03 TYPE c LENGTH 32,
-      lbl04 TYPE c LENGTH 32,
-      lbl05 TYPE c LENGTH 32,
-      lbl06 TYPE c LENGTH 32,
-      lbl07 TYPE c LENGTH 32,
-      lbl08 TYPE c LENGTH 32,
-      lbl09 TYPE c LENGTH 32,
-      lbl10 TYPE c LENGTH 32,
-      lbl11 TYPE c LENGTH 32,
-      lbl12 TYPE c LENGTH 32,
-      lbl13 TYPE c LENGTH 32,
-      lbl14 TYPE c LENGTH 32,
-      lbl15 TYPE c LENGTH 32,
-      lbl16 TYPE c LENGTH 32,
-      lbl17 TYPE c LENGTH 32,
-      lbl18 TYPE c LENGTH 32,
-      lbl19 TYPE c LENGTH 32,
-      lbl20 TYPE c LENGTH 32,
-      lbl21 TYPE c LENGTH 32,
-      lbl22 TYPE c LENGTH 32,
-      lbl23 TYPE c LENGTH 32.
 SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE title_b1.
 SELECTION-SCREEN BEGIN OF LINE.
 SELECTION-SCREEN COMMENT 1(32) lbl01 FOR FIELD p_file.
