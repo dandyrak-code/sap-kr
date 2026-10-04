@@ -17,7 +17,10 @@
 *& ★ 중요 : BDC 화면 필드명은 릴리즈/화면변형에 따라 다를 수 있다.
 *&          최초 1회 SHDB(FS00) 레코딩으로 아래 CONSTANTS 블록을 검증할 것.
 *&---------------------------------------------------------------------*
-*** 주석을 수정하다 ****
+* Checkbox input: X/1/Y/YES/TRUE = set; 0/N/NO/FALSE = clear.
+* Blank checkbox = preserve existing value (new account: SAP default).
+* Blank optional text/control fields = preserve. English text is not written.
+* Company-code extension does not change shared COA fields.
 REPORT zfi_coa_upload.
 
 TYPE-POOLS: icon.
@@ -47,6 +50,7 @@ TYPES: BEGIN OF ty_raw,            "엑셀/텍스트 1행 (21개 컬럼, 위치 
          func_area TYPE string,    " 19 기능영역
          ce90      TYPE string,    " 20 원가요소 90 존재
          waers     TYPE string,    " 21 계정통화
+         srcrow    TYPE i,         " 원본 파일 행 (컬럼 매핑 제외)
        END OF ty_raw,
        tt_raw TYPE STANDARD TABLE OF ty_raw WITH EMPTY KEY.
 
@@ -72,6 +76,10 @@ TYPES: BEGIN OF ty_acc,            "변환 완료 데이터
          xgkon     TYPE c LENGTH 1,
          fkber     TYPE c LENGTH 16,
          waers     TYPE skb1-waers,
+         invalid   TYPE abap_bool,
+         errors    TYPE string,
+         notes     TYPE string,
+         action    TYPE c LENGTH 10,
          exist_coa TYPE abap_bool,   "SKA1 존재
          exist_cc  TYPE abap_bool,   "SKB1 존재
        END OF ty_acc,
@@ -84,7 +92,9 @@ TYPES: BEGIN OF ty_log,
          txt20  TYPE skat-txt20,
          action TYPE c LENGTH 10,     " 생성 / 변경 / 스킵 / 오류 / 검증
          status TYPE c LENGTH 1,      " S 성공 / W 경고 / E 오류 / I 스킵
-         msgtxt TYPE c LENGTH 200,
+         msgtxt TYPE string,
+         want_fs TYPE skb1-fstag,
+         got_fs  TYPE skb1-fstag,
          msgid  TYPE sy-msgid,
          msgno  TYPE sy-msgno,
        END OF ty_log,
@@ -159,51 +169,161 @@ DATA: gt_raw  TYPE tt_raw,
 *&---------------------------------------------------------------------*
 *& 4. 선택화면
 *&---------------------------------------------------------------------*
-SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE text-b01.   "파일
-PARAMETERS: p_file  TYPE rlgrap-filename LOWER CASE OBLIGATORY,
-            p_sheet TYPE i DEFAULT 1,      "XLSX 시트 번호
-            p_head  TYPE i DEFAULT 2.      "헤더 행 수 (기술명+한글라벨 2줄)
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE title_b1.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl01 FOR FIELD p_file.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_file TYPE rlgrap-filename LOWER CASE OBLIGATORY.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl02 FOR FIELD p_sheet.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_sheet TYPE i DEFAULT 1.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl03 FOR FIELD p_head.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_head TYPE i DEFAULT 2.
+SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b1.
-
-SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE text-b02.   "대상
-PARAMETERS: p_ktopl TYPE ska1-ktopl OBLIGATORY,
-            p_bukrs TYPE skb1-bukrs OBLIGATORY.
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE title_b2.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl04 FOR FIELD p_ktopl.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_ktopl TYPE ska1-ktopl OBLIGATORY.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl05 FOR FIELD p_bukrs.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_bukrs TYPE skb1-bukrs OBLIGATORY.
+SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b2.
-
-SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE text-b03.   "실행옵션
-PARAMETERS: p_test TYPE abap_bool AS CHECKBOX DEFAULT 'X',  "테스트런(검증만)
-            p_chg  TYPE abap_bool AS CHECKBOX DEFAULT ' ',  "기존계정도 변경
-            p_ccd  TYPE abap_bool AS CHECKBOX DEFAULT 'X',  "회사코드데이터 포함
-            p_cate TYPE abap_bool AS CHECKBOX DEFAULT 'X',  "원가요소범주 반영
-            p_max  TYPE i DEFAULT 0.                        "최대건수(0=전체)
-SELECTION-SCREEN SKIP.
-PARAMETERS: p_mode  TYPE ctu_mode DEFAULT 'N',              "N/E/A
-            p_sess  TYPE abap_bool AS CHECKBOX DEFAULT ' ', "배치인풋 세션
-            p_group TYPE apqi-groupid DEFAULT 'ZCOA_UPLOAD'.
-SELECTION-SCREEN SKIP.
-* 진단 옵션
-PARAMETERS: p_dbg   TYPE abap_bool AS CHECKBOX DEFAULT ' ', "첫 건 BDC 표시
-            p_defsz TYPE abap_bool AS CHECKBOX DEFAULT 'X', "표준화면크기 강제
-            p_nobin TYPE abap_bool AS CHECKBOX DEFAULT ' '. "SY-BINPT 억제
+SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE title_b3.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl06 FOR FIELD p_test.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_test TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl07 FOR FIELD p_chg.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_chg TYPE abap_bool AS CHECKBOX DEFAULT ' '.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl08 FOR FIELD p_ccd.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_ccd TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl09 FOR FIELD p_cate.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_cate TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl10 FOR FIELD p_max.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_max TYPE i DEFAULT 0.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl11 FOR FIELD p_mode.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_mode TYPE ctu_mode DEFAULT 'N'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl12 FOR FIELD p_sess.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_sess TYPE abap_bool AS CHECKBOX DEFAULT ' '.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl13 FOR FIELD p_group.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_group TYPE apqi-groupid DEFAULT 'ZCOA_UPLOAD'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl14 FOR FIELD p_dbg.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_dbg TYPE abap_bool AS CHECKBOX DEFAULT ' '.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl15 FOR FIELD p_defsz.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_defsz TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl16 FOR FIELD p_nobin.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_nobin TYPE abap_bool AS CHECKBOX DEFAULT ' '.
+SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b3.
-
-SELECTION-SCREEN BEGIN OF BLOCK b4 WITH FRAME TITLE text-b04.   "고급(BDC 보정)
-PARAMETERS: p_okcre TYPE c LENGTH 20 DEFAULT '=ACC_CRE',   "생성 OK-Code
-            p_okchg TYPE c LENGTH 20 DEFAULT '=ACC_CHA',   "변경 OK-Code
-            p_fkaty TYPE c LENGTH 40
-                    DEFAULT 'GLACCOUNT_SCREEN_CAREA-KATYP', "원가요소범주 필드
-            p_subs  TYPE abap_bool AS CHECKBOX DEFAULT 'X'. "BDC_SUBSCR 전송
-SELECTION-SCREEN SKIP.
-* 화면 흐름
-*   흐름2 (기본) : ACC_CRE → GLACC_TYPE → TAB02 → TAB03 → ENTER → SAVE
-*                  =GLACC_TYPE 후에도 화면은 '유형/명칭' 탭에 머무른다는 것이
-*                  메시지 00 349 로 확인됨 → 반드시 =TAB02 로 탭을 옮겨야 한다
-*   흐름3        : ACC_CRE → GLACC_TYPE → TAB03 → SAVE  (TAB02 생략)
-*   흐름1        : ACC_CRE → TAB02 → TAB03 → SAVE       (유형변경 이벤트 생략)
-PARAMETERS: p_flow2 RADIOBUTTON GROUP fl DEFAULT 'X',
-            p_flow3 RADIOBUTTON GROUP fl,
-            p_flow1 RADIOBUTTON GROUP fl.
+SELECTION-SCREEN BEGIN OF BLOCK b4 WITH FRAME TITLE title_b4.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl17 FOR FIELD p_okcre.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_okcre TYPE c LENGTH 20 DEFAULT '=ACC_CRE'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl18 FOR FIELD p_okchg.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_okchg TYPE c LENGTH 20 DEFAULT '=ACC_CHA'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl19 FOR FIELD p_fkaty.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_fkaty TYPE c LENGTH 40 DEFAULT 'GLACCOUNT_SCREEN_CAREA-KATYP'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl20 FOR FIELD p_subs.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_subs TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl21 FOR FIELD p_flow2.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_flow2 RADIOBUTTON GROUP fl DEFAULT 'X'.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl22 FOR FIELD p_flow3.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_flow3 RADIOBUTTON GROUP fl.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(32) lbl23 FOR FIELD p_flow1.
+SELECTION-SCREEN POSITION 35.
+PARAMETERS p_flow1 RADIOBUTTON GROUP fl.
+SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b4.
+
+SELECTION-SCREEN COMMENT /1(79) in_note.
+
+INITIALIZATION.
+  in_note = '계정명: 로그인 언어로 저장 (영문 열 미반영). 체크박스 공란=유지, 0/N=해제'.
+  title_b1 = '파일 입력'.
+  title_b2 = '대상 조직'.
+  title_b3 = '실행 및 진단 옵션'.
+  title_b4 = '고급 BDC 설정 (기본값 권장)'.
+  lbl01 = '업로드 파일'.
+  lbl02 = '엑셀 시트 번호'.
+  lbl03 = '헤더 행 수'.
+  lbl04 = '계정과목표'.
+  lbl05 = '회사코드'.
+  lbl06 = '테스트 실행 (저장 안 함)'.
+  lbl07 = '기존 계정 변경 허용'.
+  lbl08 = '회사코드 데이터 포함'.
+  lbl09 = '원가요소범주 반영'.
+  lbl10 = '최대 처리 건수 (0=전체)'.
+  lbl11 = '화면 모드 (N/E/A)'.
+  lbl12 = 'SM35 세션 등록'.
+  lbl13 = '세션 이름'.
+  lbl14 = '첫 처리 대상 BDC 미리보기'.
+  lbl15 = '표준 화면 크기 사용'.
+  lbl16 = '배치입력 상태 억제 (진단)'.
+  lbl17 = '생성/확장 실행 코드'.
+  lbl18 = '기존 계정 변경 실행 코드'.
+  lbl19 = '원가요소범주 화면 필드'.
+  lbl20 = '서브스크린 정보 전송'.
+  lbl21 = '기본 흐름 (유형 확인 포함)'.
+  lbl22 = '진단 흐름 3 (사용 제한)'.
+  lbl23 = '대체 흐름 (유형 확인 생략)'.
 
 *&---------------------------------------------------------------------*
 *& 5. 이벤트
@@ -224,6 +344,7 @@ START-OF-SELECTION.
   PERFORM convert_data.
   PERFORM check_master_exist.
   PERFORM validate_data.
+  PERFORM plan_actions.
 
   IF p_dbg = abap_true AND gt_acc IS NOT INITIAL.
     PERFORM show_bdc_preview.          "첫 건의 BDC 를 SHDB 와 대조
@@ -273,6 +394,25 @@ FORM check_selection.
         lv_dummy TYPE t004-ktopl.
 
   CHECK sy-ucomm = 'ONLI' OR sy-ucomm = 'SJOB'.
+  IF sy-batch = abap_true.
+    MESSAGE 'PC 파일 입력은 백그라운드 실행을 지원하지 않습니다.' TYPE 'E'.
+  ENDIF.
+  IF p_sheet < 1 OR p_head < 0 OR p_max < 0.
+    MESSAGE '시트는 1 이상, 헤더/최대건수는 0 이상이어야 합니다.' TYPE 'E'.
+  ENDIF.
+  IF p_mode <> 'N' AND p_mode <> 'E' AND p_mode <> 'A'.
+    MESSAGE '화면 모드는 N, E, A 중 하나를 입력하세요.' TYPE 'E'.
+  ENDIF.
+  IF p_sess = abap_true AND p_group IS INITIAL.
+    MESSAGE '세션 이름을 입력하세요.' TYPE 'E'.
+  ENDIF.
+  IF p_flow3 = abap_true.
+    MESSAGE '흐름 3은 탭 이동이 불완전합니다. 기본 흐름을 사용하세요.' TYPE 'E'.
+  ENDIF.
+  IF p_okcre IS INITIAL OR p_okchg IS INITIAL OR
+     ( p_cate = abap_true AND p_fkaty IS INITIAL ).
+    MESSAGE 'BDC 실행 코드 및 범주 필드명을 확인하세요.' TYPE 'E'.
+  ENDIF.
 
   SELECT SINGLE ktopl FROM t004 INTO lv_dummy WHERE ktopl = p_ktopl.
   IF sy-subrc <> 0.
@@ -300,10 +440,14 @@ ENDFORM.
 FORM read_file.
   DATA(lv_name) = to_lower( CONV string( p_file ) ).
 
-  IF lv_name CP '*.xlsx' OR lv_name CP '*.xls'.
+  IF lv_name CP '*.xls'.
+    MESSAGE 'XLS는 지원하지 않습니다. XLSX로 다시 저장하세요.' TYPE 'E'.
+  ELSEIF lv_name CP '*.xlsx'.
     PERFORM read_xlsx.
-  ELSE.
+  ELSEIF lv_name CP '*.txt'.
     PERFORM read_txt.
+  ELSE.
+    MESSAGE 'XLSX 또는 TAB 구분 TXT 파일을 선택하세요.' TYPE 'E'.
   ENDIF.
 ENDFORM.
 
@@ -365,14 +509,15 @@ FORM read_xlsx.
     MESSAGE '엑셀 데이터를 읽지 못했습니다.' TYPE 'E'.
   ENDIF.
 
-  " cl_fdt_xl_spreadsheet 는 첫 행을 컬럼명으로 소비 → 남은 헤더 행만 스킵
-  lv_skip = COND i( WHEN p_head > 0 THEN p_head - 1 ELSE 0 ).
+  " Worksheet rows include the header rows. P_HEAD is the total rows to skip.
+  lv_skip = p_head.
 
   LOOP AT <lt_data> ASSIGNING FIELD-SYMBOL(<ls_row>).
     IF sy-tabix <= lv_skip.
       CONTINUE.
     ENDIF.
 
+    DATA(lv_excel_row) = sy-tabix.
     CLEAR ls_raw.
     DO 21 TIMES.
       DATA(lv_col) = sy-index.
@@ -384,7 +529,8 @@ FORM read_xlsx.
       UNASSIGN: <lv_src>, <lv_tgt>.
     ENDDO.
 
-    IF ls_raw-saknr IS NOT INITIAL.
+    IF ls_raw IS NOT INITIAL.
+      ls_raw-srcrow = lv_excel_row.
       APPEND ls_raw TO gt_raw.
     ENDIF.
   ENDLOOP.
@@ -394,44 +540,35 @@ ENDFORM.
 *& TAB 구분 텍스트 읽기 (백업 경로 : 엑셀 파싱 불가 시)
 *&---------------------------------------------------------------------*
 FORM read_txt.
-  TYPES: BEGIN OF ty_txt,
-           c01 TYPE c LENGTH 20, c02 TYPE c LENGTH 3,  c03 TYPE c LENGTH 10,
-           c04 TYPE c LENGTH 40, c05 TYPE c LENGTH 60, c06 TYPE c LENGTH 40,
-           c07 TYPE c LENGTH 60, c08 TYPE c LENGTH 3,  c09 TYPE c LENGTH 3,
-           c10 TYPE c LENGTH 3,  c11 TYPE c LENGTH 10, c12 TYPE c LENGTH 10,
-           c13 TYPE c LENGTH 3,  c14 TYPE c LENGTH 3,  c15 TYPE c LENGTH 5,
-           c16 TYPE c LENGTH 3,  c17 TYPE c LENGTH 5,  c18 TYPE c LENGTH 3,
-           c19 TYPE c LENGTH 20, c20 TYPE c LENGTH 5,  c21 TYPE c LENGTH 5,
-         END OF ty_txt.
-
-  DATA: lt_txt TYPE STANDARD TABLE OF ty_txt,
-        ls_r   TYPE ty_raw.
-
+  DATA: lt_lines TYPE STANDARD TABLE OF string,
+        lt_cells TYPE STANDARD TABLE OF string,
+        ls_r TYPE ty_raw,
+        lv_row TYPE i.
+  FIELD-SYMBOLS <cell> TYPE any.
   cl_gui_frontend_services=>gui_upload(
-    EXPORTING  filename            = CONV string( p_file )
-               filetype            = 'ASC'
-               has_field_separator = 'X'
-    CHANGING   data_tab            = lt_txt
-    EXCEPTIONS OTHERS              = 1 ).
+    EXPORTING filename = CONV string( p_file ) filetype = 'ASC'
+    CHANGING data_tab = lt_lines
+    EXCEPTIONS OTHERS = 1 ).
   IF sy-subrc <> 0.
     MESSAGE '텍스트 파일을 읽을 수 없습니다.' TYPE 'E'.
   ENDIF.
-
-  LOOP AT lt_txt INTO DATA(ls_txt).
-    CHECK sy-tabix > p_head.
-    CLEAR ls_r.
-    ls_r-saknr     = ls_txt-c01.  ls_r-acctype = ls_txt-c02.
-    ls_r-ktoks     = ls_txt-c03.  ls_r-txt20_ko = ls_txt-c04.
-    ls_r-txt50_ko  = ls_txt-c05.  ls_r-txt20_en = ls_txt-c06.
-    ls_r-txt50_en  = ls_txt-c07.  ls_r-mitkz    = ls_txt-c08.
-    ls_r-xmitk     = ls_txt-c09.  ls_r-xopvw    = ls_txt-c10.
-    ls_r-zuawa     = ls_txt-c11.  ls_r-fstag    = ls_txt-c12.
-    ls_r-xsalh     = ls_txt-c13.  ls_r-xintb    = ls_txt-c14.
-    ls_r-mwskz     = ls_txt-c15.  ls_r-xmwno    = ls_txt-c16.
-    ls_r-katyp     = ls_txt-c17.  ls_r-xgkon    = ls_txt-c18.
-    ls_r-func_area = ls_txt-c19.  ls_r-ce90     = ls_txt-c20.
-    ls_r-waers     = ls_txt-c21.
-    IF ls_r-saknr IS NOT INITIAL.
+  LOOP AT lt_lines INTO DATA(lv_line).
+    lv_row = sy-tabix.
+    CHECK lv_row > p_head AND lv_line IS NOT INITIAL.
+    CLEAR: ls_r, lt_cells.
+    SPLIT lv_line AT cl_abap_char_utilities=>horizontal_tab INTO TABLE lt_cells.
+    IF lines( lt_cells ) > 21.
+      MESSAGE 'TXT 파일은 21개 컬럼이어야 합니다. 구분자를 확인하세요.' TYPE 'E'.
+    ENDIF.
+    LOOP AT lt_cells INTO DATA(lv_cell).
+      ASSIGN COMPONENT sy-tabix OF STRUCTURE ls_r TO <cell>.
+      IF <cell> IS ASSIGNED.
+        <cell> = lv_cell.
+      ENDIF.
+      UNASSIGN <cell>.
+    ENDLOOP.
+    IF ls_r IS NOT INITIAL.
+      ls_r-srcrow = lv_row.
       APPEND ls_r TO gt_raw.
     ENDIF.
   ENDLOOP.
@@ -481,10 +618,7 @@ FORM convert_data.
   DATA: ls_acc  TYPE ty_acc,
         lv_i    TYPE i,
         lv_num  TYPE string,
-        lv_tmp  TYPE string,
-        lv_cwae TYPE t001-waers.
-
-  SELECT SINGLE waers FROM t001 INTO lv_cwae WHERE bukrs = p_bukrs.
+        lv_tmp  TYPE string.
 
   LOOP AT gt_raw INTO DATA(ls_raw).
     lv_i = lv_i + 1.
@@ -503,14 +637,14 @@ FORM convert_data.
 
     CLEAR ls_acc.
     ls_acc-idx    = lv_i.
-    ls_acc-srcrow = p_head + lv_i.
-
-    "--- 계정코드 : 숫자만 추출 → ALPHA 변환(10자리 선행 0) -----------
-    lv_num = ls_raw-saknr.
-    REPLACE ALL OCCURRENCES OF REGEX '[^0-9]' IN lv_num WITH ''.
-    IF lv_num IS INITIAL.
-      CONTINUE.
+    ls_acc-srcrow = ls_raw-srcrow.
+    PERFORM validate_raw USING ls_raw CHANGING ls_acc-errors.
+    IF ls_raw-txt20_en IS NOT INITIAL OR ls_raw-txt50_en IS NOT INITIAL.
+      ls_acc-notes = '영문 텍스트 컬럼 미반영 (로그인 언어 텍스트만 저장)'.
     ENDIF.
+
+    " Preserve the exact input; reject invalid values before BDC.
+    lv_num = ls_raw-saknr.
     CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
       EXPORTING input  = lv_num
       IMPORTING output = ls_acc-saknr.
@@ -526,12 +660,18 @@ FORM convert_data.
     ls_acc-mwskz   = ls_raw-mwskz.
     ls_acc-fstag   = to_upper( ls_raw-fstag ).
     ls_acc-fkber   = to_upper( ls_raw-func_area ).
-    ls_acc-xmitk   = COND #( WHEN ls_raw-xmitk IS NOT INITIAL THEN 'X' ELSE space ).
-    ls_acc-xopvw   = COND #( WHEN ls_raw-xopvw IS NOT INITIAL THEN 'X' ELSE space ).
-    ls_acc-xsalh   = COND #( WHEN ls_raw-xsalh IS NOT INITIAL THEN 'X' ELSE space ).
-    ls_acc-xintb   = COND #( WHEN ls_raw-xintb IS NOT INITIAL THEN 'X' ELSE space ).
-    ls_acc-xmwno   = COND #( WHEN ls_raw-xmwno IS NOT INITIAL THEN 'X' ELSE space ).
-    ls_acc-xgkon   = COND #( WHEN ls_raw-xgkon IS NOT INITIAL THEN 'X' ELSE space ).
+    PERFORM parse_checkbox USING ls_raw-xmitk
+      CHANGING ls_acc-xmitk ls_acc-errors.
+    PERFORM parse_checkbox USING ls_raw-xopvw
+      CHANGING ls_acc-xopvw ls_acc-errors.
+    PERFORM parse_checkbox USING ls_raw-xsalh
+      CHANGING ls_acc-xsalh ls_acc-errors.
+    PERFORM parse_checkbox USING ls_raw-xintb
+      CHANGING ls_acc-xintb ls_acc-errors.
+    PERFORM parse_checkbox USING ls_raw-xmwno
+      CHANGING ls_acc-xmwno ls_acc-errors.
+    PERFORM parse_checkbox USING ls_raw-xgkon
+      CHANGING ls_acc-xgkon ls_acc-errors.
 
     "--- 정렬키 3자리 (예: 14 → 014) ---------------------------------
     IF ls_raw-zuawa IS NOT INITIAL.
@@ -542,7 +682,6 @@ FORM convert_data.
     "--- 원가요소범주 2자리 (예: 1 → 01) ------------------------------
     IF ls_raw-katyp IS NOT INITIAL.
       lv_tmp = ls_raw-katyp.
-      REPLACE ALL OCCURRENCES OF REGEX '[^0-9]' IN lv_tmp WITH ''.
       IF lv_tmp IS NOT INITIAL.
         PERFORM lpad_zero USING lv_tmp 2 CHANGING ls_acc-katyp.
       ENDIF.
@@ -550,11 +689,12 @@ FORM convert_data.
 
     "--- 계정통화 : 공란이면 회사코드 통화 ----------------------------
     IF ls_raw-waers IS INITIAL.
-      ls_acc-waers = lv_cwae.
+      CLEAR ls_acc-waers. "Blank preserves existing currency; default for new CC later
     ELSE.
       ls_acc-waers = to_upper( ls_raw-waers ).
     ENDIF.
 
+    ls_acc-invalid = xsdbool( ls_acc-errors IS NOT INITIAL ).
     APPEND ls_acc TO gt_acc.
   ENDLOOP.
 ENDFORM.
@@ -586,6 +726,9 @@ FORM check_master_exist.
     READ TABLE lt_cc TRANSPORTING NO FIELDS
          WITH KEY saknr = <ls_a>-saknr BINARY SEARCH.
     <ls_a>-exist_cc = COND #( WHEN sy-subrc = 0 THEN abap_true ELSE abap_false ).
+    IF <ls_a>-waers IS INITIAL AND <ls_a>-exist_cc = abap_false.
+      SELECT SINGLE waers FROM t001 INTO <ls_a>-waers WHERE bukrs = p_bukrs.
+    ENDIF.
   ENDLOOP.
 ENDFORM.
 
@@ -596,14 +739,16 @@ FORM validate_data.
   DATA: ls_log  TYPE ty_log,
         lv_err  TYPE string,
         lv_land TYPE t001-land1,
-        lv_kals TYPE t005-kalsm.
+        lv_kals TYPE t005-kalsm,
+        lv_fstva TYPE t001-fstva.
 
   " 계정그룹 (OBD4)
   SELECT ktoks FROM t077s INTO TABLE @DATA(lt_ktoks) WHERE ktopl = @p_ktopl.
 
   " 필드상태그룹 (OBC4) — T004F-BUKRS 필드는 '필드상태변형' 을 담는다.
-  " 변형코드를 특정하지 않고 전체를 읽어 '어느 변형에도 없는' 경우만 경고한다.
-  SELECT fstag FROM t004f INTO TABLE @DATA(lt_fstag).
+  " 대상 회사코드의 필드상태변형으로 제한한다.
+  SELECT SINGLE fstva FROM t001 INTO lv_fstva WHERE bukrs = p_bukrs.
+  SELECT fstag FROM t004f INTO TABLE @DATA(lt_fstag) WHERE bukrs = @lv_fstva.
 
   " 세금코드 (FTXP)
   SELECT SINGLE land1 FROM t001 INTO lv_land WHERE bukrs = p_bukrs.
@@ -619,7 +764,15 @@ FORM validate_data.
   DELETE ADJACENT DUPLICATES FROM lt_zuawa COMPARING zuawa.
 
   LOOP AT gt_acc ASSIGNING FIELD-SYMBOL(<ls_a>).
-    CLEAR lv_err.
+    lv_err = <ls_a>-errors.
+
+    DATA(lv_duplicates) = 0.
+    LOOP AT gt_acc TRANSPORTING NO FIELDS WHERE saknr = <ls_a>-saknr.
+      lv_duplicates = lv_duplicates + 1.
+    ENDLOOP.
+    IF lv_duplicates > 1.
+      lv_err = |{ lv_err }파일 내 중복 계정; |.
+    ENDIF.
 
     IF <ls_a>-txt20 IS INITIAL.
       lv_err = |{ lv_err }약식텍스트 누락; |.
@@ -635,6 +788,7 @@ FORM validate_data.
       lv_err = |{ lv_err }계정그룹 { <ls_a>-ktoks } 미정의(OBD4); |.
     ENDIF.
 
+    IF p_ccd = abap_true.
     IF <ls_a>-fstag IS NOT INITIAL.
       READ TABLE lt_fstag TRANSPORTING NO FIELDS
            WITH KEY fstag = <ls_a>-fstag BINARY SEARCH.
@@ -661,15 +815,18 @@ FORM validate_data.
       ENDIF.
     ENDIF.
 
-    " 대사계정과 미결항목관리는 병행 불가 → 자동 해제
+    " 모순은 사용자 수정 대상으로 반환하며 값을 임의 변경하지 않는다.
     IF <ls_a>-mitkz IS NOT INITIAL AND <ls_a>-xopvw = 'X'.
-      CLEAR <ls_a>-xopvw.
-      lv_err = |{ lv_err }대사계정+미결항목관리 모순 → 미결항목관리 해제; |.
+
+      lv_err = |{ lv_err }대사계정+미결항목관리 모순 (입력 수정 필요); |.
     ENDIF.
 
+    ENDIF. "Company-code validations
+
     " 원가요소 정합성
-    IF <ls_a>-acctype = 'P' AND <ls_a>-katyp IS INITIAL AND p_cate = abap_true.
-      lv_err = |{ lv_err }1차원가요소(P)인데 원가요소범주 누락; |.
+    IF ( <ls_a>-acctype = 'P' OR <ls_a>-acctype = 'S' ) AND <ls_a>-katyp IS INITIAL AND p_cate = abap_true
+       AND p_ccd = abap_true AND <ls_a>-exist_cc = abap_false.
+      lv_err = |{ lv_err }원가요소(P/S)인데 원가요소범주 누락; |.
     ENDIF.
     IF <ls_a>-acctype = 'X' AND <ls_a>-katyp IS NOT INITIAL
        AND <ls_a>-katyp <> '90'.
@@ -679,14 +836,20 @@ FORM validate_data.
       lv_err = |{ lv_err }비영업손익(N)은 원가요소범주 불가; |.
     ENDIF.
 
+    IF p_ccd = abap_false AND <ls_a>-exist_coa = abap_false
+       AND ( <ls_a>-acctype = 'P' OR <ls_a>-acctype = 'S' ).
+      lv_err = |{ lv_err }P/S 신규생성은 회사코드 및 원가요소범주 반영 필요; |.
+    ENDIF.
     IF lv_err IS NOT INITIAL.
       CLEAR ls_log.
-      ls_log-icon   = icon_led_yellow.
+      <ls_a>-invalid = abap_true.
+      <ls_a>-errors = lv_err.
+      ls_log-icon   = icon_led_red.
       ls_log-srcrow = <ls_a>-srcrow.
       ls_log-saknr  = <ls_a>-saknr.
       ls_log-txt20  = <ls_a>-txt20.
       ls_log-action = '검증'.
-      ls_log-status = 'W'.
+      ls_log-status = 'E'.
       ls_log-msgtxt = lv_err.
       APPEND ls_log TO gt_log.
     ENDIF.
@@ -737,18 +900,16 @@ FORM process_upload.
     ls_log-saknr  = ls_acc-saknr.
     ls_log-txt20  = ls_acc-txt20.
 
-    " 기존 계정 처리 판단
-    IF ls_acc-exist_coa = abap_true AND p_chg = abap_false.
-      ls_log-icon   = icon_led_inactive.
+    CHECK ls_acc-invalid = abap_false.
+    IF ls_acc-action = '스킵'.
+      ls_log-icon = icon_led_inactive.
       ls_log-action = '스킵'.
       ls_log-status = 'I'.
-      ls_log-msgtxt = '이미 존재하는 계정 (기존계정 변경 옵션 미선택)'.
+      ls_log-msgtxt = '기존 계정 변경 미선택 또는 회사코드 확장 대상 아님'.
       APPEND ls_log TO gt_log.
       CONTINUE.
     ENDIF.
-
-    ls_log-action = COND #( WHEN ls_acc-exist_coa = abap_true
-                            THEN '변경' ELSE '생성' ).
+    ls_log-action = ls_acc-action.
 
     PERFORM build_bdc USING ls_acc.
 
@@ -760,8 +921,9 @@ FORM process_upload.
         EXCEPTIONS OTHERS    = 1.
       IF sy-subrc = 0.
         ls_log-icon   = icon_led_green.
-        ls_log-status = 'S'.
-        ls_log-msgtxt = |세션 { p_group } 에 등록|.
+        ls_log-status = 'I'.
+        ls_log-action = '세션등록'.
+        ls_log-msgtxt = |저장 전: SM35 세션 { p_group } 에 등록|.
       ELSE.
         ls_log-icon   = icon_led_red.
         ls_log-status = 'E'.
@@ -773,12 +935,13 @@ FORM process_upload.
 
     "--- 즉시 실행 ----------------------------------------------------
     CLEAR gt_msg.
-    CALL TRANSACTION gc_tcode USING gt_bdc
+    CALL TRANSACTION gc_tcode WITH AUTHORITY-CHECK USING gt_bdc
          OPTIONS FROM ls_opt
          MESSAGES INTO gt_msg.
     lv_subrc = sy-subrc.
 
     PERFORM collect_message USING lv_subrc CHANGING ls_log.
+    PERFORM verify_saved USING ls_acc CHANGING ls_log.
     APPEND ls_log TO gt_log.
 
     lv_cnt = lv_cnt + 1.
@@ -793,12 +956,136 @@ FORM process_upload.
 
   IF gv_open = abap_true.
     CALL FUNCTION 'BDC_CLOSE_GROUP' EXCEPTIONS OTHERS = 1.
+    IF sy-subrc <> 0.
+      MESSAGE '세션 닫기 실패. SM35에서 세션 상태를 확인하세요.' TYPE 'S' DISPLAY LIKE 'E'.
+    ENDIF.
+    CLEAR gv_open.
   ENDIF.
 ENDFORM.
 
 *&---------------------------------------------------------------------*
 *& CALL TRANSACTION 결과 메시지 정리
 *&---------------------------------------------------------------------*
+FORM compare_saved USING iv_actual TYPE any iv_expected TYPE any
+                         iv_label TYPE any iv_checkbox TYPE abap_bool
+                   CHANGING cv_diff TYPE string.
+  IF iv_checkbox = abap_true.
+    CHECK iv_expected <> '-'.
+  ELSE.
+    CHECK iv_expected IS NOT INITIAL.
+  ENDIF.
+  IF iv_actual <> iv_expected.
+    cv_diff = |{ cv_diff }{ iv_label } 값 불일치 (기대='{ iv_expected }', 실제='{ iv_actual }'); |.
+  ENDIF.
+ENDFORM.
+
+FORM verify_saved USING is_acc TYPE ty_acc CHANGING cs_log TYPE ty_log.
+  DATA: ls_coa TYPE ska1, ls_cc TYPE skb1, ls_text TYPE skat,
+        lv_diff TYPE string, lv_coa_found TYPE abap_bool,
+        lv_cc_found TYPE abap_bool, lv_kokrs TYPE tka02-kokrs,
+        lv_katyp TYPE cskb-katyp.
+  FIELD-SYMBOLS <coa_value> TYPE any.
+  SELECT SINGLE * FROM ska1 BYPASSING BUFFER INTO ls_coa
+    WHERE ktopl = p_ktopl AND saknr = is_acc-saknr.
+  lv_coa_found = xsdbool( sy-subrc = 0 ).
+  IF lv_coa_found = abap_false.
+    cs_log-icon = icon_led_red.
+    cs_log-status = 'E'.
+    cs_log-msgtxt = |저장 확인 실패: SKA1 계정 없음 / { cs_log-msgtxt }|.
+    RETURN.
+  ENDIF.
+  IF is_acc-action <> '확장'.
+    PERFORM compare_saved USING ls_coa-ktoks is_acc-ktoks
+      '계정그룹' abap_false CHANGING lv_diff.
+    ASSIGN COMPONENT 'GLACCOUNT_TYPE' OF STRUCTURE ls_coa TO <coa_value>.
+    IF <coa_value> IS ASSIGNED.
+      PERFORM compare_saved USING <coa_value> is_acc-acctype
+        '계정유형' abap_false CHANGING lv_diff.
+    ELSE.
+      lv_diff = |{ lv_diff }계정유형 저장 검증 불가; |.
+    ENDIF.
+    UNASSIGN <coa_value>.
+    IF is_acc-fkber IS NOT INITIAL.
+      ASSIGN COMPONENT 'FUNC_AREA' OF STRUCTURE ls_coa TO <coa_value>.
+      IF <coa_value> IS ASSIGNED.
+        PERFORM compare_saved USING <coa_value> is_acc-fkber
+          '기능영역' abap_false CHANGING lv_diff.
+      ELSE.
+        lv_diff = |{ lv_diff }기능영역 저장 검증 불가; |.
+      ENDIF.
+      UNASSIGN <coa_value>.
+    ENDIF.
+    SELECT SINGLE * FROM skat BYPASSING BUFFER INTO ls_text
+      WHERE ktopl = p_ktopl AND saknr = is_acc-saknr AND spras = sy-langu.
+    PERFORM compare_saved USING ls_text-txt20 is_acc-txt20
+      '로그인 언어 약식명' abap_false CHANGING lv_diff.
+    PERFORM compare_saved USING ls_text-txt50 is_acc-txt50
+      '로그인 언어 계정명' abap_false CHANGING lv_diff.
+  ENDIF.
+  IF p_ccd = abap_true.
+    cs_log-want_fs = is_acc-fstag.
+    SELECT SINGLE * FROM skb1 BYPASSING BUFFER INTO ls_cc
+      WHERE bukrs = p_bukrs AND saknr = is_acc-saknr.
+    lv_cc_found = xsdbool( sy-subrc = 0 ).
+    cs_log-got_fs = ls_cc-fstag.
+    IF lv_cc_found = abap_false.
+      lv_diff = |{ lv_diff }회사코드 확장 미완료; |.
+    ELSE.
+      PERFORM compare_saved USING ls_cc-waers is_acc-waers
+        '계정통화' abap_false CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-mitkz is_acc-mitkz
+        '대사계정유형' abap_false CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-zuawa is_acc-zuawa
+        '정렬키' abap_false CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-fstag is_acc-fstag
+        '필드상태그룹' abap_false CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-mwskz is_acc-mwskz
+        '세금범주' abap_false CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-xmitk is_acc-xmitk
+        '대사계정입력' abap_true CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-xopvw is_acc-xopvw
+        '미결항목관리' abap_true CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-xsalh is_acc-xsalh
+        '현지통화잔액' abap_true CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-xintb is_acc-xintb
+        '자동전기만' abap_true CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-xmwno is_acc-xmwno
+        '세금없이전기' abap_true CHANGING lv_diff.
+      PERFORM compare_saved USING ls_cc-xgkon is_acc-xgkon
+        '현금흐름' abap_true CHANGING lv_diff.
+    ENDIF.
+    IF p_cate = abap_true AND is_acc-katyp IS NOT INITIAL.
+      SELECT SINGLE kokrs FROM tka02 INTO lv_kokrs
+        WHERE bukrs = p_bukrs AND gsber = space.
+      IF sy-subrc = 0.
+        SELECT SINGLE katyp FROM cskb BYPASSING BUFFER INTO lv_katyp
+          WHERE kokrs = lv_kokrs AND kstar = is_acc-saknr
+            AND datab <= sy-datum AND datbi >= sy-datum.
+        PERFORM compare_saved USING lv_katyp is_acc-katyp
+          '원가요소범주' abap_false CHANGING lv_diff.
+      ELSE.
+        lv_diff = |{ lv_diff }관리회계영역 확인 불가: 원가요소범주 재확인 필요; |.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+  IF lv_diff IS NOT INITIAL.
+    cs_log-icon = icon_led_yellow.
+    cs_log-status = 'W'.
+    cs_log-msgtxt = |계정 존재, 반영값 확인 필요: { lv_diff } / { cs_log-msgtxt }|.
+  ELSEIF cs_log-status = 'E'.
+    cs_log-icon = icon_led_yellow.
+    cs_log-status = 'W'.
+    cs_log-msgtxt = |저장값 일치, BDC 오류 메시지 확인 필요 / { cs_log-msgtxt }|.
+  ELSE.
+    cs_log-msgtxt = |저장값 확인 완료 / { cs_log-msgtxt }|.
+  ENDIF.
+  IF is_acc-notes IS NOT INITIAL.
+    cs_log-icon = icon_led_yellow.
+    cs_log-status = 'W'.
+    cs_log-msgtxt = |{ cs_log-msgtxt } / { is_acc-notes }|.
+  ENDIF.
+ENDFORM.
+
 FORM collect_message USING iv_subrc TYPE sy-subrc
                      CHANGING cs_log TYPE ty_log.
   DATA: lv_txt  TYPE string,
@@ -837,7 +1124,7 @@ FORM collect_message USING iv_subrc TYPE sy-subrc
   ELSE.
     cs_log-icon   = icon_led_red.
     cs_log-status = 'E'.
-    cs_log-action = '오류'.
+
     IF lv_txt IS INITIAL.
       " 메시지가 하나도 없다 = 트랜잭션이 화면 단계에서 끊겼다는 뜻.
       cs_log-msgtxt = |SUBRC={ iv_subrc } · SAP 메시지 없음 → 화면 시퀀스 불일치 | &&
@@ -855,7 +1142,13 @@ FORM show_bdc_preview.
   DATA: lt_view TYPE STANDARD TABLE OF bdcdata,
         lv_ttl  TYPE lvc_title.
 
-  READ TABLE gt_acc INTO DATA(ls_first) INDEX 1.
+  LOOP AT gt_acc INTO DATA(ls_first) WHERE invalid = abap_false.
+    IF ls_first-action <> '스킵'.
+      EXIT.
+    ENDIF.
+  ENDLOOP.
+  CHECK ls_first IS NOT INITIAL AND ls_first-invalid = abap_false
+        AND ls_first-action <> '스킵'.
   CHECK sy-subrc = 0.
 
   PERFORM build_bdc USING ls_first.
@@ -902,11 +1195,10 @@ FORM build_bdc USING is_acc TYPE ty_acc.
   CLEAR gt_bdc.
 
   "===== ① 초기화면 : 계정 + 회사코드 =================================
-  lv_ok = COND #( WHEN is_acc-exist_coa = abap_true THEN p_okchg ELSE p_okcre ).
+  lv_ok = COND #( WHEN is_acc-action = '변경' THEN p_okchg ELSE p_okcre ).
   PERFORM bdc_dynpro USING gc_prog gc_dynp.
   PERFORM bdc_field  USING 'BDC_OKCODE' lv_ok.
   PERFORM bdc_sub    USING gc_s_head.
-  PERFORM bdc_field  USING 'BDC_CURSOR' gc_f_saknr.
   PERFORM bdc_field  USING gc_f_saknr is_acc-saknr.
   IF p_ccd = abap_true.
     PERFORM bdc_field USING gc_f_bukrs p_bukrs.
@@ -949,12 +1241,12 @@ FORM build_bdc USING is_acc TYPE ty_acc.
   PERFORM bdc_sub   USING gc_s_t2a1.
   PERFORM bdc_field USING gc_f_waers is_acc-waers.
   PERFORM bdc_field USING gc_f_mwskz is_acc-mwskz.
-  PERFORM bdc_field USING gc_f_xmwno is_acc-xmwno.
+  PERFORM bdc_checkbox USING gc_f_xmwno is_acc-xmwno.
   PERFORM bdc_field USING gc_f_mitkz is_acc-mitkz.
   " 회사코드 계정관리
   PERFORM bdc_sub   USING gc_s_t2a2.
-  PERFORM bdc_field USING gc_f_xsalh is_acc-xsalh.
-  PERFORM bdc_field USING gc_f_xopvw is_acc-xopvw.
+  PERFORM bdc_checkbox USING gc_f_xsalh is_acc-xsalh.
+  PERFORM bdc_checkbox USING gc_f_xopvw is_acc-xopvw.
   PERFORM bdc_field USING gc_f_zuawa is_acc-zuawa.
   " 원가요소 — 반드시 이 서브스크린 마커 뒤에 와야 한다
   PERFORM bdc_sub   USING gc_s_t2a3.
@@ -986,16 +1278,19 @@ FORM build_tab_type USING is_acc TYPE ty_acc iv_ok TYPE any.
   PERFORM bdc_sub    USING gc_s_tab.
   PERFORM bdc_sub    USING gc_s_subsc.
   PERFORM bdc_sub    USING gc_s_t1a1.
+  IF is_acc-action <> '확장'.
   " 계정유형 / 계정그룹
   PERFORM bdc_sub   USING gc_s_t1a2.
-  PERFORM bdc_field USING 'BDC_CURSOR' gc_f_ktoks.
   PERFORM bdc_field USING gc_f_type  is_acc-acctype.
-  PERFORM bdc_field USING gc_f_ktoks is_acc-ktoks.
+  IF is_acc-exist_coa = abap_false.
+    PERFORM bdc_field USING gc_f_ktoks is_acc-ktoks.
+  ENDIF.
   " 텍스트
   PERFORM bdc_sub   USING gc_s_t1a3.
   PERFORM bdc_field USING gc_f_txt20 is_acc-txt20.
   PERFORM bdc_field USING gc_f_txt50 is_acc-txt50.
   PERFORM bdc_field USING gc_f_fkber is_acc-fkber.
+  ENDIF.
   PERFORM bdc_sub USING gc_s_t1a4.
   PERFORM bdc_sub USING gc_s_t1a5.
   PERFORM bdc_sub USING gc_s_a6.
@@ -1013,13 +1308,12 @@ FORM build_tab_bank USING is_acc TYPE ty_acc iv_ok TYPE any.
   PERFORM bdc_sub    USING gc_s_subsc.
   " 회사코드 전표생성 통제 : 필드상태그룹 / 자동전기만 / 대사계정 입력가능
   PERFORM bdc_sub   USING gc_s_t3a1.
-  PERFORM bdc_field USING 'BDC_CURSOR' gc_f_fstag.
   PERFORM bdc_field USING gc_f_fstag is_acc-fstag.
-  PERFORM bdc_field USING gc_f_xintb is_acc-xintb.
-  PERFORM bdc_field USING gc_f_xmitk is_acc-xmitk.
+  PERFORM bdc_checkbox USING gc_f_xintb is_acc-xintb.
+  PERFORM bdc_checkbox USING gc_f_xmitk is_acc-xmitk.
   " 은행/재무 상세 : 현금흐름 관련
   PERFORM bdc_sub   USING gc_s_t3a2.
-  PERFORM bdc_field USING gc_f_xgkon is_acc-xgkon.
+  PERFORM bdc_checkbox USING gc_f_xgkon is_acc-xgkon.
   PERFORM bdc_sub USING gc_s_t3a3.
   PERFORM bdc_sub USING gc_s_a4a.
   PERFORM bdc_sub USING gc_s_a5a.
@@ -1042,6 +1336,76 @@ FORM bdc_dynpro USING iv_prog TYPE any iv_dynp TYPE any.
   ls_bdc-dynpro   = iv_dynp.
   ls_bdc-dynbegin = 'X'.
   APPEND ls_bdc TO gt_bdc.
+ENDFORM.
+
+
+FORM bdc_checkbox USING iv_name TYPE any iv_value TYPE any.
+  DATA ls_bdc TYPE bdcdata.
+  CHECK iv_value <> '-'. "Blank source = keep existing/default
+  ls_bdc-fnam = iv_name.
+  ls_bdc-fval = iv_value. "Space is deliberately sent to clear a checkbox
+  APPEND ls_bdc TO gt_bdc.
+ENDFORM.
+
+FORM parse_checkbox USING iv_value TYPE string
+                    CHANGING cv_flag TYPE c cv_errors TYPE string.
+  DATA(lv_value) = to_upper( iv_value ).
+  CASE lv_value.
+    WHEN ''. cv_flag = '-'.
+    WHEN 'X' OR '1' OR 'Y' OR 'YES' OR 'TRUE'. cv_flag = 'X'.
+    WHEN '0' OR 'N' OR 'NO' OR 'FALSE'. CLEAR cv_flag.
+    WHEN OTHERS.
+      cv_errors = |{ cv_errors }체크박스 값 '{ iv_value }' 부적합; |.
+  ENDCASE.
+ENDFORM.
+
+FORM validate_raw USING is_raw TYPE ty_raw CHANGING cv_errors TYPE string.
+  DATA: lv_len TYPE i, lv_max TYPE i.
+  FIELD-SYMBOLS <value> TYPE any.
+  IF is_raw-saknr IS INITIAL OR strlen( is_raw-saknr ) > 10
+     OR is_raw-saknr CN '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'.
+    cv_errors = |{ cv_errors }계정번호 형식/길이 오류 (영문/숫자 최대 10자리); |.
+  ENDIF.
+  DO 21 TIMES.
+    ASSIGN COMPONENT sy-index OF STRUCTURE is_raw TO <value>.
+    CASE sy-index.
+      WHEN 1. lv_max = 10.
+      WHEN 2 OR 8. lv_max = 1.
+      WHEN 3 OR 12. lv_max = 4.
+      WHEN 4 OR 6. lv_max = 20.
+      WHEN 5 OR 7. lv_max = 50.
+      WHEN 11. lv_max = 3.
+      WHEN 15 OR 17. lv_max = 2.
+      WHEN 19. lv_max = 16.
+      WHEN 21. lv_max = 5.
+      WHEN OTHERS. lv_max = 0.
+    ENDCASE.
+    lv_len = strlen( <value> ).
+    IF lv_max > 0 AND lv_len > lv_max.
+      cv_errors = |{ cv_errors }컬럼 { sy-index } 길이 초과 (최대 { lv_max }); |.
+    ENDIF.
+    UNASSIGN <value>.
+  ENDDO.
+  IF is_raw-katyp IS NOT INITIAL AND is_raw-katyp CN '0123456789'.
+    cv_errors = |{ cv_errors }원가요소범주는 숫자로 입력; |.
+  ENDIF.
+  IF is_raw-zuawa IS NOT INITIAL AND is_raw-zuawa CN '0123456789'.
+    cv_errors = |{ cv_errors }정렬키는 숫자로 입력; |.
+  ENDIF.
+ENDFORM.
+
+FORM plan_actions.
+  LOOP AT gt_acc ASSIGNING FIELD-SYMBOL(<acc>).
+    IF <acc>-exist_coa = abap_false.
+      <acc>-action = '생성'.
+    ELSEIF p_ccd = abap_true AND <acc>-exist_cc = abap_false.
+      <acc>-action = '확장'.
+    ELSEIF p_chg = abap_true.
+      <acc>-action = '변경'.
+    ELSE.
+      <acc>-action = '스킵'.
+    ENDIF.
+  ENDLOOP.
 ENDFORM.
 
 FORM bdc_field USING iv_fnam TYPE any iv_fval TYPE any.
@@ -1067,19 +1431,25 @@ FORM display_log.
   " 테스트런이면 검증을 통과한 건도 '예정' 으로 표시
   IF p_test = abap_true.
     LOOP AT gt_acc INTO DATA(ls_a).
-      READ TABLE gt_log TRANSPORTING NO FIELDS WITH KEY saknr = ls_a-saknr.
+      READ TABLE gt_log TRANSPORTING NO FIELDS WITH KEY srcrow = ls_a-srcrow.
       CHECK sy-subrc <> 0.
       CLEAR ls_log.
       ls_log-icon   = icon_led_green.
       ls_log-srcrow = ls_a-srcrow.
       ls_log-saknr  = ls_a-saknr.
       ls_log-txt20  = ls_a-txt20.
-      ls_log-action = COND #( WHEN ls_a-exist_coa = abap_true
-                              THEN '변경예정' ELSE '생성예정' ).
-      ls_log-status = 'S'.
-      ls_log-msgtxt = |유형={ ls_a-acctype } 그룹={ ls_a-ktoks } | &&
-                      |FSTAG={ ls_a-fstag } 범주={ ls_a-katyp } | &&
-                      |통화={ ls_a-waers }|.
+      ls_log-action = ls_a-action.
+      ls_log-status = 'I'.
+      IF ls_a-action = '스킵'.
+        ls_log-icon = icon_led_inactive.
+        ls_log-msgtxt = '기존 계정 변경 옵션 미선택: 실행 시 스킵'.
+      ELSE.
+        ls_log-msgtxt = |저장 안 함: { ls_a-action } 예정 / 유형={ ls_a-acctype } | &&
+                       |그룹={ ls_a-ktoks } 통화={ ls_a-waers }|.
+      ENDIF.
+      IF ls_a-notes IS NOT INITIAL.
+        ls_log-msgtxt = |{ ls_log-msgtxt } / { ls_a-notes }|.
+      ENDIF.
       APPEND ls_log TO gt_log.
     ENDLOOP.
   ENDIF.
@@ -1099,7 +1469,7 @@ FORM display_log.
                             THEN '[테스트런] ' ELSE '[실행] ' ) }| &&
             |COA={ p_ktopl } 회사코드={ p_bukrs } / | &&
             |대상 { lines( gt_acc ) }건 · 성공 { lv_s } · 경고 { lv_w } · | &&
-            |오류 { lv_e } · 스킵 { lv_i }|.
+            |오류 { lv_e } · 예정/스킵/등록 { lv_i }|.
 
   TRY.
       cl_salv_table=>factory( IMPORTING r_salv_table = DATA(lo_alv)
@@ -1115,6 +1485,8 @@ FORM display_log.
           lo_cols->get_column( 'TXT20'  )->set_medium_text( '계정명' ).
           lo_cols->get_column( 'ACTION' )->set_short_text( '처리' ).
           lo_cols->get_column( 'MSGTXT' )->set_medium_text( '메시지' ).
+          lo_cols->get_column( 'WANT_FS' )->set_medium_text( '기대 필드상태그룹' ).
+          lo_cols->get_column( 'GOT_FS' )->set_medium_text( '실제 필드상태그룹' ).
           lo_cols->get_column( 'STATUS' )->set_technical( abap_true ).
         CATCH cx_salv_not_found.
       ENDTRY.
@@ -1126,3 +1498,4 @@ FORM display_log.
       MESSAGE lv_salv_msg TYPE 'S' DISPLAY LIKE 'E'.
   ENDTRY.
 ENDFORM.
+
