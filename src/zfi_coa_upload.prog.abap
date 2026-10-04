@@ -507,15 +507,15 @@ FORM read_xlsx.
     MESSAGE '엑셀 데이터를 읽지 못했습니다.' TYPE 'E'.
   ENDIF.
 
-  " cl_fdt_xl_spreadsheet 는 첫 행을 컬럼명으로 소비 → 남은 헤더 행만 스킵
-  lv_skip = COND i( WHEN p_head > 0 THEN p_head - 1 ELSE 0 ).
+  " Worksheet rows include the header rows. P_HEAD is the total rows to skip.
+  lv_skip = p_head.
 
   LOOP AT <lt_data> ASSIGNING FIELD-SYMBOL(<ls_row>).
     IF sy-tabix <= lv_skip.
       CONTINUE.
     ENDIF.
 
-    DATA(lv_excel_row) = sy-tabix + 1.
+    DATA(lv_excel_row) = sy-tabix.
     CLEAR ls_raw.
     DO 21 TIMES.
       DATA(lv_col) = sy-index.
