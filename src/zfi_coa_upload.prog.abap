@@ -93,6 +93,8 @@ TYPES: BEGIN OF ty_log,
          action TYPE c LENGTH 10,     " 생성 / 변경 / 스킵 / 오류 / 검증
          status TYPE c LENGTH 1,      " S 성공 / W 경고 / E 오류 / I 스킵
          msgtxt TYPE string,
+         want_fs TYPE skb1-fstag,
+         got_fs  TYPE skb1-fstag,
          msgid  TYPE sy-msgid,
          msgno  TYPE sy-msgno,
        END OF ty_log,
@@ -973,7 +975,7 @@ FORM compare_saved USING iv_actual TYPE any iv_expected TYPE any
     CHECK iv_expected IS NOT INITIAL.
   ENDIF.
   IF iv_actual <> iv_expected.
-    cv_diff = |{ cv_diff }{ iv_label } 값 불일치; |.
+    cv_diff = |{ cv_diff }{ iv_label } 값 불일치 (기대='{ iv_expected }', 실제='{ iv_actual }'); |.
   ENDIF.
 ENDFORM.
 
@@ -1021,9 +1023,11 @@ FORM verify_saved USING is_acc TYPE ty_acc CHANGING cs_log TYPE ty_log.
       '로그인 언어 계정명' abap_false CHANGING lv_diff.
   ENDIF.
   IF p_ccd = abap_true.
+    cs_log-want_fs = is_acc-fstag.
     SELECT SINGLE * FROM skb1 BYPASSING BUFFER INTO ls_cc
       WHERE bukrs = p_bukrs AND saknr = is_acc-saknr.
     lv_cc_found = xsdbool( sy-subrc = 0 ).
+    cs_log-got_fs = ls_cc-fstag.
     IF lv_cc_found = abap_false.
       lv_diff = |{ lv_diff }회사코드 확장 미완료; |.
     ELSE.
@@ -1195,7 +1199,6 @@ FORM build_bdc USING is_acc TYPE ty_acc.
   PERFORM bdc_dynpro USING gc_prog gc_dynp.
   PERFORM bdc_field  USING 'BDC_OKCODE' lv_ok.
   PERFORM bdc_sub    USING gc_s_head.
-  PERFORM bdc_field  USING 'BDC_CURSOR' gc_f_saknr.
   PERFORM bdc_field  USING gc_f_saknr is_acc-saknr.
   IF p_ccd = abap_true.
     PERFORM bdc_field USING gc_f_bukrs p_bukrs.
@@ -1278,9 +1281,10 @@ FORM build_tab_type USING is_acc TYPE ty_acc iv_ok TYPE any.
   IF is_acc-action <> '확장'.
   " 계정유형 / 계정그룹
   PERFORM bdc_sub   USING gc_s_t1a2.
-  PERFORM bdc_field USING 'BDC_CURSOR' gc_f_ktoks.
   PERFORM bdc_field USING gc_f_type  is_acc-acctype.
-  PERFORM bdc_field USING gc_f_ktoks is_acc-ktoks.
+  IF is_acc-exist_coa = abap_false.
+    PERFORM bdc_field USING gc_f_ktoks is_acc-ktoks.
+  ENDIF.
   " 텍스트
   PERFORM bdc_sub   USING gc_s_t1a3.
   PERFORM bdc_field USING gc_f_txt20 is_acc-txt20.
@@ -1304,7 +1308,6 @@ FORM build_tab_bank USING is_acc TYPE ty_acc iv_ok TYPE any.
   PERFORM bdc_sub    USING gc_s_subsc.
   " 회사코드 전표생성 통제 : 필드상태그룹 / 자동전기만 / 대사계정 입력가능
   PERFORM bdc_sub   USING gc_s_t3a1.
-  PERFORM bdc_field USING 'BDC_CURSOR' gc_f_fstag.
   PERFORM bdc_field USING gc_f_fstag is_acc-fstag.
   PERFORM bdc_checkbox USING gc_f_xintb is_acc-xintb.
   PERFORM bdc_checkbox USING gc_f_xmitk is_acc-xmitk.
@@ -1482,6 +1485,8 @@ FORM display_log.
           lo_cols->get_column( 'TXT20'  )->set_medium_text( '계정명' ).
           lo_cols->get_column( 'ACTION' )->set_short_text( '처리' ).
           lo_cols->get_column( 'MSGTXT' )->set_medium_text( '메시지' ).
+          lo_cols->get_column( 'WANT_FS' )->set_medium_text( '기대 필드상태그룹' ).
+          lo_cols->get_column( 'GOT_FS' )->set_medium_text( '실제 필드상태그룹' ).
           lo_cols->get_column( 'STATUS' )->set_technical( abap_true ).
         CATCH cx_salv_not_found.
       ENDTRY.
