@@ -1,0 +1,13 @@
+{
+  "BASEINFO": {
+    "FROM": [
+      "TKA01",
+      "TKB9B",
+      "TKB9C",
+      "TKB9D",
+      "TKB9E",
+      "TKB9F",
+      "TKB9G"
+    ]
+  }
+}

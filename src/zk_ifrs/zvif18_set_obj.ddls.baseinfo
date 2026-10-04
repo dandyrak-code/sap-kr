@@ -1,0 +1,12 @@
+{
+  "BASEINFO": {
+    "FROM": [
+      "ZVIF18_SET_EXP",
+      "CSKS",
+      "CSKT",
+      "SKA1",
+      "SKAT",
+      "TKA01"
+    ]
+  }
+}

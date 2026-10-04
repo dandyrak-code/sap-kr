@@ -1,0 +1,11 @@
+{
+  "BASEINFO": {
+    "FROM": [
+      "SKAT",
+      "TKA01",
+      "TKB5B",
+      "TKB5D",
+      "TKB6"
+    ]
+  }
+}

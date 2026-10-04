@@ -1,0 +1,17 @@
+{
+  "BASEINFO": {
+    "FROM": [
+      "SETLEAF",
+      "SKAT",
+      "SKB1",
+      "T001",
+      "TKA01",
+      "TKA02",
+      "TKB9B",
+      "TKB9C",
+      "TKB9D",
+      "TKB9F",
+      "TKB9G"
+    ]
+  }
+}

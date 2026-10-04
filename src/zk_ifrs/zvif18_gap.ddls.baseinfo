@@ -1,0 +1,10 @@
+{
+  "BASEINFO": {
+    "FROM": [
+      "ZVIF18_MAP",
+      "ZVIF18_PATS",
+      "ZVIF18_USAGE",
+      "TKA01"
+    ]
+  }
+}

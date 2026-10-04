@@ -1,0 +1,11 @@
+{
+  "BASEINFO": {
+    "FROM": [
+      "ZVIF18_ALLOC",
+      "ZVIF18_ALLOC_RCV",
+      "ZVIF18_SET_OBJ",
+      "SKA1",
+      "TKA01"
+    ]
+  }
+}

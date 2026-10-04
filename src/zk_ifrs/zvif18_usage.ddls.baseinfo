@@ -1,0 +1,12 @@
+{
+  "BASEINFO": {
+    "FROM": [
+      "ZVIF18_ALLOC_ACCT",
+      "ZVIF18_CYC_ACCT",
+      "ZVIF18_CYC_HDR",
+      "ZVIF18_PATS_ACCT",
+      "ZVIF18_SET_OBJ",
+      "TKA01"
+    ]
+  }
+}
