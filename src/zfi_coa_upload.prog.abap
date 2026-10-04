@@ -291,10 +291,10 @@ PARAMETERS p_flow1 RADIOBUTTON GROUP fl.
 SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b4.
 
-SELECTION-SCREEN COMMENT /1(79) input_note.
+SELECTION-SCREEN COMMENT /1(79) in_note.
 
 INITIALIZATION.
-  input_note = '계정명: 로그인 언어로 저장 (영문 열 미반영). 체크박스 공란=유지, 0/N=해제'.
+  in_note = '계정명: 로그인 언어로 저장 (영문 열 미반영). 체크박스 공란=유지, 0/N=해제'.
   title_b1 = '파일 입력'.
   title_b2 = '대상 조직'.
   title_b3 = '실행 및 진단 옵션'.
