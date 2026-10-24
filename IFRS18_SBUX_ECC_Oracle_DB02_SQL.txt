@@ -1,0 +1,1215 @@
+/* ===================================================================================== */
+/*  IFRS18 CO 영향도 - 스타벅스 ECC 6.0 / Oracle 용 DB02(DBACOCKPIT) SQL                   */
+/*  작성: 2026-10-24 · 원본 IFRS18_ZVIF18_L1_DB02_SQL(S/4HANA·HANA)을 ECC·Oracle 로 재작성  */
+/* ..................................................................................... */
+/*  고정 조직값 : 회사코드 '1000' / 관리회계영역 '1000' / 계정과목표 '1000'               */
+/*  운영관심영역: TKA01-ERKRS(관리회계영역 1000)에서 자동으로 읽음                        */
+/*  PA 전송구조 : 'E2' (원가요소그룹 레벨 0 + 하위 1단계까지 전개)                         */
+/*  데이터 기준 : 품질서버 2024년 08월까지 → 거래량은 2024년 P01~P08                       */
+/* ..................................................................................... */
+/*  사용법                                                                               */
+/*   1. DBACOCKPIT → SQL Command Editor 를 엽니다.                                        */
+/*      (Oracle 기준 Performance → Additional Functions 아래, 버전에 따라 Diagnostics 아래)*/
+/*   2. [nn] 한 문장씩 복사해 실행합니다. 끝에 세미콜론(;)을 붙이지 마세요.                */
+/*   3. 모든 문장은 SELECT 로 시작합니다. WITH 는 SELECT * FROM ( ... ) X 안에 넣었습니다. */
+/*   4. 처음에는 [00] 으로 ECC 필드가 실제 있는지 확인한 뒤 진행하세요.                    */
+/* ..................................................................................... */
+/*  실행 전에 바꿀 값 (메모장 '모두 바꾸기')                                               */
+/*   * 클라이언트 '100' → QAS 클라이언트. 따옴표까지 포함해 바꾸면 '1000' 과 겹치지 않습니다.*/
+/*   * 텍스트 언어 '3'(한국어) → 텍스트가 안 나오면 'E'. ('3' 은 언어 조건에만 썼습니다)   */
+/*   * 원장 '0L', 연도 '2024' → [01c] 결과를 보고 필요 시 수정([03] [04] 에만 있음)        */
+/*   * 매핑 → [12] [13] [14] 의 mp 블록에 붙여넣기 (Excel 수식은 아래 참고)                */
+/* ..................................................................................... */
+/*  HANA 원본 대비 바뀐 점                                                               */
+/*   * Oracle 의 빈 CHAR 는 '' 가 아니라 ' '(공백 1자) → 모든 공란 판정을 TRIM() IS NULL 로 */
+/*   * ACDOCA/FINSC_LEDGER 없음 → FAGLFLEXT(New GL) 또는 GLT0, CO 는 COSP/COSS 합계 테이블 */
+/*   * ECC 2차 원가요소는 SKA1 에 없음 → 그룹·범위 전개는 CSKA(원가요소) 기준, 텍스트 CSKU */
+/*   * ECC 원가요소그룹(0102)의 SUBCLASS 는 관리회계영역('1000')                          */
+/*   * SUBSTRING → SUBSTR, CAST NVARCHAR/TINYINT 제거, 중복 서브쿼리는 WITH 로 정리        */
+/*   * 신계정이 아직 없어도 판정되도록 IMPACT/GAP 은 '범위 값 직접 비교(rng)' 방식 사용     */
+/*   * 세트의 제외값(VALSIGN='E')은 반영하지 않습니다(원본과 동일).                         */
+/* ..................................................................................... */
+/*  매핑 행 만들기 Excel 수식 (A=구계정, B=신계정, C=IFRS18 구분, 계정이 숫자일 때)         */
+/*   ="SELECT '"&TEXT(A2,"0000000000")&"' AS saknr_old, '"&TEXT(B2,"0000000000")&"' AS saknr_new, '"&C2&"' AS ifrs18_cat FROM dual UNION ALL" */
+/*   → 마지막 행의 UNION ALL 만 지우고 mp 블록 안에 붙여넣습니다.                          */
+/* ===================================================================================== */
+
+/* 목차 */
+/*   [00]  필드 존재 확인(DD03L)              [00b] T811C 사이클 테이블 구분값 확인       */
+/*   [01]  조직(회사→COA→관리회계영역→운영관심영역)  [01b] New GL 활성 여부  [01c] 원장 확인 */
+/*   [02]  계정 마스터(G/L + 2차원가요소)      [03]  G/L 거래량(FAGLFLEXT) [03b] GLT0 대안 */
+/*   [04]  CO 거래량(COSP/COSS, 오브젝트 유형별)                                          */
+/*   [05]  원가요소그룹 전개(+E2 사용 여부)     [05b] 2단계 이상 그룹 탐지                  */
+/*   [06]  사이클·세그먼트(E2 사용 표시)        [07]  사이클이 쓰는 계정                     */
+/*   [08]  E2 전송구조(소스·값필드·사용 사이클)  [09]  E2 계정 전개(중복 할당 표시)           */
+/*   [10]  배부구조/정산(선택)                  [11]  계정별 CO 사용처 통합                  */
+/*   [12]  매핑 점검(행당 1줄)                  [13]  매핑별 변경 대상·조치                  */
+/*   [14]  누락 점검(GAP)                                                                */
+
+
+/* ===================================================================================== */
+/* [00] 필드 존재 확인 - 아래 문장에서 쓰는 ECC 필드가 있는지 먼저 봅니다                  */
+/* ===================================================================================== */
+SELECT tabname, position, fieldname, keyflag, rollname, datatype, leng
+  FROM dd03l
+ WHERE as4local = 'A'
+   AND fieldname NOT LIKE '.%'
+   AND tabname IN ('T811C', 'T811S', 'T811K', 'T811L', 'TKB9C', 'TKB9E', 'TKB9F', 'TKB9G',
+                   'TKB5E', 'TKB6', 'TKB1A', 'SKA1', 'CSKB', 'FAGLFLEXT', 'FAGL_ACTIVEC')
+ ORDER BY tabname, position
+
+
+/* ===================================================================================== */
+/* [00b] T811C 사이클 테이블 구분값 - PA 사이클의 TAB 값(CE?+운영관심영역) 확인용           */
+/* ===================================================================================== */
+SELECT tab, COUNT(*) AS cycle_cnt, MIN(sdate) AS min_sdate, MAX(sdate) AS max_sdate
+  FROM t811c
+ WHERE mandt = '100'
+ GROUP BY tab
+ ORDER BY tab
+
+
+/* ===================================================================================== */
+/* [01] 조직: 회사코드 → 계정과목표 → 관리회계영역 → 운영관심영역                         */
+/* ===================================================================================== */
+SELECT t.bukrs, t.butxt, t.land1, t.waers, t.ktopl, t.periv,
+       k2.kokrs, k1.bezei AS kokrs_text, k1.ktopl AS kokrs_ktopl, k1.erkrs
+  FROM t001 t
+  LEFT OUTER JOIN tka02 k2 ON k2.mandt = t.mandt AND k2.bukrs = t.bukrs AND TRIM(k2.gsber) IS NULL
+  LEFT OUTER JOIN tka01 k1 ON k1.mandt = k2.mandt AND k1.kokrs = k2.kokrs
+ WHERE t.mandt = '100' AND t.bukrs = '1000'
+
+
+/* ===================================================================================== */
+/* [01b] New GL 활성 여부 - ACTIVE = 'X' 이면 [03], 아니면 [03b] 사용                       */
+/* ===================================================================================== */
+SELECT * FROM fagl_activec WHERE mandt = '100'
+
+
+/* ===================================================================================== */
+/* [01c] 2024년 회사 1000 이 쓰는 원장 - 리딩 원장(보통 0L) 확인                            */
+/* ===================================================================================== */
+SELECT rldnr, COUNT(*) AS row_cnt
+  FROM faglflext
+ WHERE rclnt = '100' AND rbukrs = '1000' AND ryear = '2024'
+ GROUP BY rldnr
+
+
+/* ===================================================================================== */
+/* [02] 계정 마스터: 회사 1000 의 G/L 계정 + G/L 이 아닌 2차 원가요소                        */
+/*      src = GL(1차/BS) / CE_ONLY(2차 원가요소, 예: 배부 42·정산 21)                      */
+/* ===================================================================================== */
+SELECT * FROM (
+  SELECT 'GL' AS src, b.bukrs, b.saknr AS kstar, x.txt20, x.txt50,
+         a.ktoks, a.xbilk, a.gvtyp, c.katyp, c.datab AS ce_datab,
+         b.fstag, b.mitkz, b.xspeb, b.xloeb, a.xspeb AS xspeb_coa, a.xloev AS xloev_coa
+    FROM skb1 b
+   INNER JOIN ska1 a ON a.mandt = b.mandt AND a.ktopl = '1000' AND a.saknr = b.saknr
+    LEFT OUTER JOIN skat x ON x.mandt = b.mandt AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = b.saknr
+    LEFT OUTER JOIN cskb c ON c.mandt = b.mandt AND c.kokrs = '1000' AND c.kstar = b.saknr AND c.datbi = '99991231'
+   WHERE b.mandt = '100' AND b.bukrs = '1000'
+  UNION ALL
+  SELECT 'CE_ONLY', '1000', c.kstar, u.ktext, u.ltext,
+         ' ', ' ', ' ', c.katyp, c.datab,
+         ' ', ' ', ' ', ' ', ' ', ' '
+    FROM cskb c
+    LEFT OUTER JOIN csku u ON u.mandt = c.mandt AND u.spras = '3' AND u.ktopl = '1000' AND u.kstar = c.kstar
+   WHERE c.mandt = '100' AND c.kokrs = '1000' AND c.datbi = '99991231'
+     AND NOT EXISTS (SELECT 1 FROM ska1 a WHERE a.mandt = c.mandt AND a.ktopl = '1000' AND a.saknr = c.kstar)
+) X
+ORDER BY kstar
+
+
+/* ===================================================================================== */
+/* [03] G/L 거래량 (New GL: FAGLFLEXT 합계 테이블, 2024 P01~P08)                          */
+/*      원장 '0L', 레코드유형 '0'(실적), 버전 '001'                                         */
+/* ===================================================================================== */
+SELECT * FROM (
+  SELECT f.racct,
+         MAX(x.txt20) AS txt20,
+         COUNT(DISTINCT CASE WHEN TRIM(f.rcntr) IS NOT NULL THEN f.rcntr END) AS cctr_cnt,
+         SUM(f.hslvt) AS hsl_carry_fwd,
+         SUM(CASE WHEN f.drcrk = 'S' THEN f.hsl01 + f.hsl02 + f.hsl03 + f.hsl04
+                                        + f.hsl05 + f.hsl06 + f.hsl07 + f.hsl08 ELSE 0 END) AS hsl_debit_p01_08,
+         SUM(CASE WHEN f.drcrk = 'H' THEN f.hsl01 + f.hsl02 + f.hsl03 + f.hsl04
+                                        + f.hsl05 + f.hsl06 + f.hsl07 + f.hsl08 ELSE 0 END) AS hsl_credit_p01_08,
+         SUM(f.hsl01 + f.hsl02 + f.hsl03 + f.hsl04 + f.hsl05 + f.hsl06 + f.hsl07 + f.hsl08) AS hsl_net_p01_08
+    FROM faglflext f
+    LEFT OUTER JOIN skat x ON x.mandt = f.rclnt AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = f.racct
+   WHERE f.rclnt = '100' AND f.rldnr = '0L' AND f.rrcty = '0' AND f.rvers = '001'
+     AND f.rbukrs = '1000' AND f.ryear = '2024'
+   GROUP BY f.racct
+) X
+ORDER BY racct
+
+
+/* ===================================================================================== */
+/* [03b] G/L 거래량 대안 (Classic GL: GLT0) - [01b] 가 비활성일 때만 사용                   */
+/* ===================================================================================== */
+SELECT * FROM (
+  SELECT g.racct,
+         MAX(x.txt20) AS txt20,
+         SUM(g.hslvt) AS hsl_carry_fwd,
+         SUM(CASE WHEN g.drcrk = 'S' THEN g.hsl01 + g.hsl02 + g.hsl03 + g.hsl04
+                                        + g.hsl05 + g.hsl06 + g.hsl07 + g.hsl08 ELSE 0 END) AS hsl_debit_p01_08,
+         SUM(CASE WHEN g.drcrk = 'H' THEN g.hsl01 + g.hsl02 + g.hsl03 + g.hsl04
+                                        + g.hsl05 + g.hsl06 + g.hsl07 + g.hsl08 ELSE 0 END) AS hsl_credit_p01_08,
+         SUM(g.hsl01 + g.hsl02 + g.hsl03 + g.hsl04 + g.hsl05 + g.hsl06 + g.hsl07 + g.hsl08) AS hsl_net_p01_08
+    FROM glt0 g
+    LEFT OUTER JOIN skat x ON x.mandt = g.rclnt AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = g.racct
+   WHERE g.rclnt = '100' AND g.rldnr = '00' AND g.rrcty = '0' AND g.rvers = '001'
+     AND g.bukrs = '1000' AND g.ryear = '2024'
+   GROUP BY g.racct
+) X
+ORDER BY racct
+
+
+/* ===================================================================================== */
+/* [04] CO 거래량 (COSP=1차, COSS=2차, 2024 P01~P08 실적, 관리회계영역 통화)               */
+/*      obj_type: KS=코스트센터, OR=오더, PR=WBS 등. 테이블이 커서 수 분 걸릴 수 있습니다.  */
+/* ===================================================================================== */
+SELECT X.*, u.ktext
+  FROM (
+        SELECT 'COSP' AS src, p.kstar, SUBSTR(p.objnr, 1, 2) AS obj_type,
+               COUNT(DISTINCT p.objnr) AS obj_cnt,
+               SUM(p.wkg001 + p.wkg002 + p.wkg003 + p.wkg004
+                 + p.wkg005 + p.wkg006 + p.wkg007 + p.wkg008) AS wkg_p01_08
+          FROM cosp p
+         WHERE p.mandt = '100' AND p.lednr = '00' AND p.gjahr = '2024'
+           AND p.wrttp = '04' AND p.versn = '000'
+           AND (p.objnr NOT LIKE 'KS%' OR p.objnr LIKE 'KS1000%')
+         GROUP BY p.kstar, SUBSTR(p.objnr, 1, 2)
+        UNION ALL
+        SELECT 'COSS', s.kstar, SUBSTR(s.objnr, 1, 2),
+               COUNT(DISTINCT s.objnr),
+               SUM(s.wkg001 + s.wkg002 + s.wkg003 + s.wkg004
+                 + s.wkg005 + s.wkg006 + s.wkg007 + s.wkg008)
+          FROM coss s
+         WHERE s.mandt = '100' AND s.lednr = '00' AND s.gjahr = '2024'
+           AND s.wrttp = '04' AND s.versn = '000'
+           AND (s.objnr NOT LIKE 'KS%' OR s.objnr LIKE 'KS1000%')
+         GROUP BY s.kstar, SUBSTR(s.objnr, 1, 2)
+       ) X
+  LEFT OUTER JOIN csku u ON u.mandt = '100' AND u.spras = '3' AND u.ktopl = '1000' AND u.kstar = X.kstar
+ ORDER BY X.kstar, X.src, X.obj_type
+
+
+/* ===================================================================================== */
+/* [05] 원가요소그룹 전개 (클래스 0102, SUBCLASS '1000', 레벨 0 + 1)                       */
+/*      in_e2 = 'X' 이면 E2 전송구조 소스로 쓰이는 그룹                                     */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  grp AS (
+    SELECT h.setname, t.descript AS set_text, 0 AS lvl, l.setname AS leaf_set, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+      LEFT OUTER JOIN setheadert t ON t.mandt = h.mandt AND t.setclass = h.setclass AND t.subclass = h.subclass
+                                  AND t.setname = h.setname AND t.langu = '3'
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, t.descript, 1, l.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+      LEFT OUTER JOIN setheadert t ON t.mandt = h.mandt AND t.setclass = h.setclass AND t.subclass = h.subclass
+                                  AND t.setname = h.setname AND t.langu = '3'
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  )
+  SELECT g.setname, g.set_text, g.lvl, g.leaf_set, g.valfrom, g.valto,
+         a.kstar, NVL(x.txt20, u.ktext) AS kstar_text, b.katyp,
+         CASE WHEN EXISTS (SELECT 1 FROM tkb9g s WHERE s.mandt = '100' AND s.ersch = 'E2'
+                              AND s.kokrs = '1000' AND s.setnr = g.setname)
+                OR EXISTS (SELECT 1 FROM tkb9e s WHERE s.mandt = '100' AND s.ersch = 'E2'
+                              AND s.kokrs = '1000' AND s.setnr = g.setname)
+              THEN 'X' ELSE ' ' END AS in_e2
+    FROM grp g
+    LEFT OUTER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                          AND a.kstar >= g.valfrom
+                          AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+    LEFT OUTER JOIN skat x ON x.mandt = '100' AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = a.kstar
+    LEFT OUTER JOIN csku u ON u.mandt = '100' AND u.spras = '3' AND u.ktopl = '1000' AND u.kstar = a.kstar
+    LEFT OUTER JOIN cskb b ON b.mandt = '100' AND b.kokrs = '1000' AND b.kstar = a.kstar AND b.datbi = '99991231'
+) X
+ORDER BY in_e2 DESC, setname, kstar
+
+
+/* ===================================================================================== */
+/* [05b] 하위 2단계 이상인 원가요소그룹 탐지 - 결과가 0건이어야 레벨 0+1 전개로 충분합니다  */
+/* ===================================================================================== */
+SELECT n1.setname, n1.subsetname AS lvl1_set, n2.subsetname AS lvl2_set
+  FROM setnode n1
+ INNER JOIN setnode n2 ON n2.mandt = n1.mandt AND n2.setclass = n1.subsetcls
+                      AND n2.subclass = n1.subsetscls AND n2.setname = n1.subsetname
+ WHERE n1.mandt = '100' AND n1.setclass = '0102' AND n1.subclass = '1000'
+
+
+/* ===================================================================================== */
+/* [06] 사이클·세그먼트 (PA 사이클 = TAB 'CE%' + 운영관심영역, CCA 사이클 = 'CCSS')        */
+/*      uses_e2 = 'X' 인 세그먼트가 E2 전송구조로 배부합니다                               */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  erk AS (
+    SELECT erkrs FROM tka01 WHERE mandt = '100' AND kokrs = '1000'
+  ),
+  cyc AS (
+    SELECT c.tab, c.cycle, c.sdate, c.edate,
+           CASE WHEN c.tab = 'CCSS' THEN 'CCA' ELSE 'PA' END AS cyc_area
+      FROM t811c c
+     WHERE c.mandt = '100'
+       AND (   (c.tab LIKE 'CE%' AND SUBSTR(c.tab, 4, 4) = (SELECT erkrs FROM erk))
+            OR (c.tab = 'CCSS' AND EXISTS (SELECT 1 FROM t811k k
+                                            WHERE k.mandt = c.mandt AND k.tab = c.tab AND k.cycle = c.cycle
+                                              AND k.sdate = c.sdate AND k.seqnr = '0000'
+                                              AND k.field = 'KOKRS' AND k.valmin = '1000')) )
+  )
+  SELECT c.cyc_area, c.tab, c.cycle, c.sdate, c.edate, ht.txt AS cycle_text,
+         s.seqnr, s.name AS seg_name, st.txt AS seg_text,
+         s.asacc, s.ersch, s.absch,
+         CASE WHEN s.ersch = 'E2' THEN 'X' ELSE ' ' END AS uses_e2
+    FROM cyc c
+    LEFT OUTER JOIN t811l ht ON ht.mandt = '100' AND ht.tab = c.tab AND ht.cycle = c.cycle
+                            AND ht.sdate = c.sdate AND ht.seqnr = '0000' AND ht.langu = '3'
+    LEFT OUTER JOIN t811s s  ON s.mandt = '100' AND s.tab = c.tab AND s.cycle = c.cycle AND s.sdate = c.sdate
+    LEFT OUTER JOIN t811l st ON st.mandt = '100' AND st.tab = s.tab AND st.cycle = s.cycle
+                            AND st.sdate = s.sdate AND st.seqnr = s.seqnr AND st.langu = '3'
+) X
+/* 현재 유효분만 보려면 다음 줄 주석 해제: WHERE edate >= '20240801' */
+ORDER BY cyc_area, cycle, sdate, seqnr
+
+
+/* ===================================================================================== */
+/* [07] 사이클이 쓰는 계정 (세그먼트 기준값의 범위·그룹 전개 + 배부원가요소)               */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  erk AS (
+    SELECT erkrs FROM tka01 WHERE mandt = '100' AND kokrs = '1000'
+  ),
+  grp AS (
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  ),
+  grp_acct AS (
+    SELECT DISTINCT g.setname, a.kstar
+      FROM grp g
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= g.valfrom
+                      AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+  ),
+  cyc AS (
+    SELECT c.tab, c.cycle, c.sdate,
+           CASE WHEN c.tab = 'CCSS' THEN 'CCA' ELSE 'PA' END AS cyc_area
+      FROM t811c c
+     WHERE c.mandt = '100'
+       AND (   (c.tab LIKE 'CE%' AND SUBSTR(c.tab, 4, 4) = (SELECT erkrs FROM erk))
+            OR (c.tab = 'CCSS' AND EXISTS (SELECT 1 FROM t811k k
+                                            WHERE k.mandt = c.mandt AND k.tab = c.tab AND k.cycle = c.cycle
+                                              AND k.sdate = c.sdate AND k.seqnr = '0000'
+                                              AND k.field = 'KOKRS' AND k.valmin = '1000')) )
+  ),
+  cyc_key AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, c.cyc_area,
+           DECODE(k.setkind, '0', 'Cycle', '1', 'SenderControl', '2', 'Sender',
+                             '4', 'ReceiverControl', '5', 'CycleSenderControl', 'Receiver') AS acct_role,
+           k.setname, k.valmin, k.valmax
+      FROM t811k k
+     INNER JOIN cyc c ON c.tab = k.tab AND c.cycle = k.cycle AND c.sdate = k.sdate
+     WHERE k.mandt = '100' AND k.field IN ('KSTAR', 'RACCT')
+  ),
+  cyc_acct AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, a.kstar,
+           'RANGE' AS src_type, ' ' AS setname
+      FROM cyc_key k
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= k.valmin
+                      AND a.kstar <= CASE WHEN TRIM(k.valmax) IS NULL THEN k.valmin ELSE k.valmax END
+     WHERE TRIM(k.setname) IS NULL AND TRIM(k.valmin) IS NOT NULL
+    UNION
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, g.kstar, 'SET', k.setname
+      FROM cyc_key k
+     INNER JOIN grp_acct g ON g.setname = k.setname
+     WHERE TRIM(k.setname) IS NOT NULL
+    UNION
+    SELECT s.tab, s.cycle, s.sdate, s.seqnr, c.cyc_area, 'AssessmentCE', s.asacc, 'ASACC', ' '
+      FROM t811s s
+     INNER JOIN cyc c ON c.tab = s.tab AND c.cycle = s.cycle AND c.sdate = s.sdate
+     WHERE s.mandt = '100' AND TRIM(s.asacc) IS NOT NULL
+  )
+  SELECT a.cyc_area, a.tab, a.cycle, a.sdate, a.seqnr, a.acct_role, a.src_type, a.setname,
+         a.kstar, NVL(x.txt20, u.ktext) AS kstar_text, b.katyp
+    FROM cyc_acct a
+    LEFT OUTER JOIN skat x ON x.mandt = '100' AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = a.kstar
+    LEFT OUTER JOIN csku u ON u.mandt = '100' AND u.spras = '3' AND u.ktopl = '1000' AND u.kstar = a.kstar
+    LEFT OUTER JOIN cskb b ON b.mandt = '100' AND b.kokrs = '1000' AND b.kstar = a.kstar AND b.datbi = '99991231'
+) X
+ORDER BY cyc_area, cycle, sdate, seqnr, kstar
+
+
+/* ===================================================================================== */
+/* [08] E2 PA 전송구조: 할당별 소스(그룹/범위)·값필드·이 구조를 쓰는 사이클 수              */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  erk AS (
+    SELECT erkrs FROM tka01 WHERE mandt = '100' AND kokrs = '1000'
+  ),
+  src AS (
+    SELECT g.erzuo, 'TKB9G' AS src_table, ' ' AS fname, g.setnr, g.valmin, g.valmax
+      FROM tkb9g g
+     WHERE g.mandt = '100' AND g.ersch = 'E2' AND g.kokrs = '1000'
+    UNION ALL
+    SELECT e.erzuo, 'TKB9E', e.fname, e.setnr, ' ', ' '
+      FROM tkb9e e
+     WHERE e.mandt = '100' AND e.ersch = 'E2' AND e.kokrs = '1000'
+  ),
+  seg AS (
+    SELECT COUNT(*) AS seg_cnt, COUNT(DISTINCT s.tab || s.cycle) AS cycle_cnt, MAX(s.sdate) AS last_sdate
+      FROM t811s s
+     WHERE s.mandt = '100' AND s.ersch = 'E2'
+  )
+  SELECT c.ersch, bt.stext AS ersch_text, c.erzuo, dt.ztext AS erzuo_text,
+         s.src_table, s.fname, s.setnr, s.valmin, s.valmax,
+         f.wrtfld, f.fvkz, f.mwkz,
+         seg.seg_cnt, seg.cycle_cnt, seg.last_sdate
+    FROM tkb9c c
+   CROSS JOIN erk
+   CROSS JOIN seg
+    LEFT OUTER JOIN src s    ON s.erzuo = c.erzuo
+    LEFT OUTER JOIN tkb9f f  ON f.mandt = c.mandt AND f.ersch = c.ersch AND f.erzuo = c.erzuo AND f.erkrs = erk.erkrs
+    LEFT OUTER JOIN tkb9b bt ON bt.mandt = c.mandt AND bt.spras = '3' AND bt.ersch = c.ersch
+    LEFT OUTER JOIN tkb9d dt ON dt.mandt = c.mandt AND dt.spras = '3' AND dt.ersch = c.ersch AND dt.erzuo = c.erzuo
+   WHERE c.mandt = '100' AND c.ersch = 'E2'
+) X
+ORDER BY erzuo, src_table, setnr
+
+
+/* ===================================================================================== */
+/* [09] E2 계정 전개: 원가요소별 할당·값필드. assign_cnt > 1 이면 중복 할당(배부 오류 원인) */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  erk AS (
+    SELECT erkrs FROM tka01 WHERE mandt = '100' AND kokrs = '1000'
+  ),
+  grp AS (
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  ),
+  grp_acct AS (
+    SELECT DISTINCT g.setname, a.kstar
+      FROM grp g
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= g.valfrom
+                      AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+  ),
+  pa_src AS (
+    SELECT g.erzuo, g.setnr, g.valmin, g.valmax
+      FROM tkb9g g
+     WHERE g.mandt = '100' AND g.ersch = 'E2' AND g.kokrs = '1000'
+    UNION ALL
+    SELECT e.erzuo, e.setnr, ' ', ' '
+      FROM tkb9e e
+     WHERE e.mandt = '100' AND e.ersch = 'E2' AND e.kokrs = '1000'
+       AND (TRIM(e.fname) IS NULL OR e.fname = 'KSTAR')
+  ),
+  pa_acct AS (
+    SELECT p.erzuo, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM pa_src p
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= p.valmin
+                      AND a.kstar <= CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION
+    SELECT p.erzuo, g.kstar, 'SET', p.setnr
+      FROM pa_src p
+     INNER JOIN grp_acct g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+  )
+  SELECT p.kstar, NVL(x.txt20, u.ktext) AS kstar_text, b.katyp,
+         p.erzuo, dt.ztext AS erzuo_text, p.src_type, p.setnr, f.wrtfld, f.fvkz,
+         COUNT(DISTINCT p.erzuo) OVER (PARTITION BY p.kstar) AS assign_cnt
+    FROM pa_acct p
+   CROSS JOIN erk
+    LEFT OUTER JOIN tkb9d dt ON dt.mandt = '100' AND dt.spras = '3' AND dt.ersch = 'E2' AND dt.erzuo = p.erzuo
+    LEFT OUTER JOIN tkb9f f  ON f.mandt = '100' AND f.ersch = 'E2' AND f.erzuo = p.erzuo AND f.erkrs = erk.erkrs
+    LEFT OUTER JOIN skat x   ON x.mandt = '100' AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = p.kstar
+    LEFT OUTER JOIN csku u   ON u.mandt = '100' AND u.spras = '3' AND u.ktopl = '1000' AND u.kstar = p.kstar
+    LEFT OUTER JOIN cskb b   ON b.mandt = '100' AND b.kokrs = '1000' AND b.kstar = p.kstar AND b.datbi = '99991231'
+) X
+ORDER BY assign_cnt DESC, kstar, erzuo
+
+
+/* ===================================================================================== */
+/* [10] (선택) 배부구조 소스·정산 원가요소 + 이 배부구조를 쓰는 정산프로파일 수            */
+/*      오더/WBS 정산을 쓰는 경우에만 의미가 있습니다                                       */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  grp AS (
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  ),
+  grp_acct AS (
+    SELECT DISTINCT g.setname, a.kstar
+      FROM grp g
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= g.valfrom
+                      AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+  ),
+  al_acct AS (
+    SELECT e.absch, e.abzuo, 'Source' AS acct_role, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM tkb5e e
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= e.kstar_min
+                      AND a.kstar <= CASE WHEN TRIM(e.kstar_max) IS NULL THEN e.kstar_min ELSE e.kstar_max END
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR'
+       AND TRIM(e.setnr) IS NULL AND TRIM(e.kstar_min) IS NOT NULL
+    UNION
+    SELECT e.absch, e.abzuo, 'Source', g.kstar, 'SET', e.setnr
+      FROM tkb5e e
+     INNER JOIN grp_acct g ON g.setname = e.setnr
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR' AND TRIM(e.setnr) IS NOT NULL
+    UNION
+    SELECT r.absch, r.abzuo, 'SettlementCE/' || r.emtyp, r.kstar, 'TKB6', ' '
+      FROM tkb6 r
+     WHERE r.mandt = '100' AND r.kokrs = '1000' AND TRIM(r.kstar) IS NOT NULL
+  )
+  SELECT a.absch, bt.stext AS absch_text, a.abzuo, a.acct_role, a.src_type, a.setnr,
+         a.kstar, NVL(x.txt20, u.ktext) AS kstar_text,
+         (SELECT COUNT(*) FROM tkb1a p WHERE p.mandt = '100' AND p.absch = a.absch) AS profile_cnt
+    FROM al_acct a
+    LEFT OUTER JOIN tkb5b bt ON bt.mandt = '100' AND bt.spras = '3' AND bt.absch = a.absch
+    LEFT OUTER JOIN skat x   ON x.mandt = '100' AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = a.kstar
+    LEFT OUTER JOIN csku u   ON u.mandt = '100' AND u.spras = '3' AND u.ktopl = '1000' AND u.kstar = a.kstar
+) X
+ORDER BY absch, abzuo, kstar
+
+
+/* ===================================================================================== */
+/* [11] 계정별 CO 사용처 통합 (CYCLE / PATS(E2) / ALLOC / GROUP)                          */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  erk AS (
+    SELECT erkrs FROM tka01 WHERE mandt = '100' AND kokrs = '1000'
+  ),
+  grp AS (
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  ),
+  grp_acct AS (
+    SELECT DISTINCT g.setname, a.kstar
+      FROM grp g
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= g.valfrom
+                      AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+  ),
+  cyc AS (
+    SELECT c.tab, c.cycle, c.sdate,
+           CASE WHEN c.tab = 'CCSS' THEN 'CCA' ELSE 'PA' END AS cyc_area
+      FROM t811c c
+     WHERE c.mandt = '100'
+       AND (   (c.tab LIKE 'CE%' AND SUBSTR(c.tab, 4, 4) = (SELECT erkrs FROM erk))
+            OR (c.tab = 'CCSS' AND EXISTS (SELECT 1 FROM t811k k
+                                            WHERE k.mandt = c.mandt AND k.tab = c.tab AND k.cycle = c.cycle
+                                              AND k.sdate = c.sdate AND k.seqnr = '0000'
+                                              AND k.field = 'KOKRS' AND k.valmin = '1000')) )
+  ),
+  cyc_key AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, c.cyc_area,
+           DECODE(k.setkind, '0', 'Cycle', '1', 'SenderControl', '2', 'Sender',
+                             '4', 'ReceiverControl', '5', 'CycleSenderControl', 'Receiver') AS acct_role,
+           k.setname, k.valmin, k.valmax
+      FROM t811k k
+     INNER JOIN cyc c ON c.tab = k.tab AND c.cycle = k.cycle AND c.sdate = k.sdate
+     WHERE k.mandt = '100' AND k.field IN ('KSTAR', 'RACCT')
+  ),
+  cyc_acct AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, a.kstar,
+           'RANGE' AS src_type, ' ' AS setname
+      FROM cyc_key k
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= k.valmin
+                      AND a.kstar <= CASE WHEN TRIM(k.valmax) IS NULL THEN k.valmin ELSE k.valmax END
+     WHERE TRIM(k.setname) IS NULL AND TRIM(k.valmin) IS NOT NULL
+    UNION
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, g.kstar, 'SET', k.setname
+      FROM cyc_key k
+     INNER JOIN grp_acct g ON g.setname = k.setname
+     WHERE TRIM(k.setname) IS NOT NULL
+    UNION
+    SELECT s.tab, s.cycle, s.sdate, s.seqnr, c.cyc_area, 'AssessmentCE', s.asacc, 'ASACC', ' '
+      FROM t811s s
+     INNER JOIN cyc c ON c.tab = s.tab AND c.cycle = s.cycle AND c.sdate = s.sdate
+     WHERE s.mandt = '100' AND TRIM(s.asacc) IS NOT NULL
+  ),
+  pa_src AS (
+    SELECT g.erzuo, g.setnr, g.valmin, g.valmax
+      FROM tkb9g g
+     WHERE g.mandt = '100' AND g.ersch = 'E2' AND g.kokrs = '1000'
+    UNION ALL
+    SELECT e.erzuo, e.setnr, ' ', ' '
+      FROM tkb9e e
+     WHERE e.mandt = '100' AND e.ersch = 'E2' AND e.kokrs = '1000'
+       AND (TRIM(e.fname) IS NULL OR e.fname = 'KSTAR')
+  ),
+  pa_acct AS (
+    SELECT p.erzuo, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM pa_src p
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= p.valmin
+                      AND a.kstar <= CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION
+    SELECT p.erzuo, g.kstar, 'SET', p.setnr
+      FROM pa_src p
+     INNER JOIN grp_acct g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+  ),
+  pa_vf AS (
+    SELECT f.erzuo, MIN(f.wrtfld) AS wrtfld
+      FROM tkb9f f
+     WHERE f.mandt = '100' AND f.ersch = 'E2' AND f.erkrs = (SELECT erkrs FROM erk)
+     GROUP BY f.erzuo
+  ),
+  al_acct AS (
+    SELECT e.absch, e.abzuo, 'Source' AS acct_role, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM tkb5e e
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= e.kstar_min
+                      AND a.kstar <= CASE WHEN TRIM(e.kstar_max) IS NULL THEN e.kstar_min ELSE e.kstar_max END
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR'
+       AND TRIM(e.setnr) IS NULL AND TRIM(e.kstar_min) IS NOT NULL
+    UNION
+    SELECT e.absch, e.abzuo, 'Source', g.kstar, 'SET', e.setnr
+      FROM tkb5e e
+     INNER JOIN grp_acct g ON g.setname = e.setnr
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR' AND TRIM(e.setnr) IS NOT NULL
+    UNION
+    SELECT r.absch, r.abzuo, 'SettlementCE/' || r.emtyp, r.kstar, 'TKB6', ' '
+      FROM tkb6 r
+     WHERE r.mandt = '100' AND r.kokrs = '1000' AND TRIM(r.kstar) IS NOT NULL
+  ),
+  use_all AS (
+    SELECT kstar, 'CYCLE' AS usage_area, cycle AS obj_id, seqnr AS obj_sub, acct_role,
+           cyc_area AS extra, src_type, setname AS setnr, sdate AS valid_from
+      FROM cyc_acct
+    UNION ALL
+    SELECT p.kstar, 'PATS', 'E2', p.erzuo, 'Source', NVL(v.wrtfld, ' '), p.src_type, p.setnr, '00000000'
+      FROM pa_acct p
+      LEFT OUTER JOIN pa_vf v ON v.erzuo = p.erzuo
+    UNION ALL
+    SELECT kstar, 'ALLOC', absch, abzuo, acct_role, ' ', src_type, setnr, '00000000'
+      FROM al_acct
+    UNION ALL
+    SELECT kstar, 'GROUP', setname, ' ', 'GroupMember', ' ', 'SET', setname, '00000000'
+      FROM grp_acct
+  )
+  SELECT u.kstar, NVL(x.txt20, t.ktext) AS kstar_text, u.usage_area, u.obj_id, u.obj_sub,
+         u.acct_role, u.extra, u.src_type, u.setnr, u.valid_from
+    FROM use_all u
+    LEFT OUTER JOIN skat x ON x.mandt = '100' AND x.spras = '3' AND x.ktopl = '1000' AND x.saknr = u.kstar
+    LEFT OUTER JOIN csku t ON t.mandt = '100' AND t.spras = '3' AND t.ktopl = '1000' AND t.kstar = u.kstar
+) X
+ORDER BY kstar, usage_area, obj_id, obj_sub
+
+
+/* ===================================================================================== */
+/* [12] 매핑 점검 (매핑 1행당 1줄) - 신계정 생성 여부, 원가요소 범주, E2 할당 변화         */
+/*      new_e2_assign 은 '범위 값 직접 비교' → 신계정이 아직 없어도 어느 할당에 들어갈지 보임 */
+/* ===================================================================================== */
+SELECT X.*,
+       CASE WHEN X.old_e2_assign IS NULL AND X.new_e2_assign IS NULL THEN 'NOT_IN_E2'
+            WHEN X.new_e2_assign IS NULL                          THEN 'NEW_OUT_OF_E2'
+            WHEN X.new_e2_assign_cnt > 1                          THEN 'NEW_MULTI_ASSIGN'
+            WHEN X.old_e2_assign IS NULL                          THEN 'NEW_ONLY_IN_E2'
+            WHEN X.old_e2_assign <> X.new_e2_assign               THEN 'VALUE_FIELD_CHANGES'
+            ELSE 'SAME_ASSIGN' END AS e2_status
+  FROM (
+  WITH
+  mp AS (
+    /* ▼ 매핑 붙여넣기 (계정은 10자리 0채움, 아래 2행은 예시) */
+    SELECT '0000000001' AS saknr_old, '0000000002' AS saknr_new, 'OPERATING' AS ifrs18_cat FROM dual UNION ALL
+    SELECT '0000000003' AS saknr_old, '0000000004' AS saknr_new, 'INVESTING' AS ifrs18_cat FROM dual
+    /* ▲ 매핑 끝 */
+  ),
+  grp AS (
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  ),
+  grp_acct AS (
+    SELECT DISTINCT g.setname, a.kstar
+      FROM grp g
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= g.valfrom
+                      AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+  ),
+  pa_src AS (
+    SELECT g.erzuo, g.setnr, g.valmin, g.valmax
+      FROM tkb9g g
+     WHERE g.mandt = '100' AND g.ersch = 'E2' AND g.kokrs = '1000'
+    UNION ALL
+    SELECT e.erzuo, e.setnr, ' ', ' '
+      FROM tkb9e e
+     WHERE e.mandt = '100' AND e.ersch = 'E2' AND e.kokrs = '1000'
+       AND (TRIM(e.fname) IS NULL OR e.fname = 'KSTAR')
+  ),
+  pa_acct AS (
+    SELECT p.erzuo, a.kstar
+      FROM pa_src p
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= p.valmin
+                      AND a.kstar <= CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION
+    SELECT p.erzuo, g.kstar
+      FROM pa_src p
+     INNER JOIN grp_acct g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+  ),
+  pa_rng AS (
+    SELECT p.erzuo, p.valmin AS lo,
+           CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END AS hi
+      FROM pa_src p
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION ALL
+    SELECT p.erzuo, g.valfrom,
+           CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM pa_src p
+     INNER JOIN grp g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+  )
+  SELECT m.saknr_old, NVL(xo.txt20, uo.ktext) AS old_text, bo.katyp AS old_katyp,
+         (SELECT MIN(p.erzuo) FROM pa_acct p WHERE p.kstar = m.saknr_old) AS old_e2_assign,
+         m.saknr_new, NVL(xn.txt20, un.ktext) AS new_text,
+         CASE WHEN EXISTS (SELECT 1 FROM ska1 a WHERE a.mandt = '100' AND a.ktopl = '1000'
+                              AND a.saknr = m.saknr_new) THEN 'X' ELSE ' ' END AS new_in_coa,
+         CASE WHEN EXISTS (SELECT 1 FROM skb1 s WHERE s.mandt = '100' AND s.bukrs = '1000'
+                              AND s.saknr = m.saknr_new) THEN 'X' ELSE ' ' END AS new_in_bukrs,
+         bn.katyp AS new_katyp,
+         (SELECT MIN(r.erzuo) FROM pa_rng r WHERE m.saknr_new BETWEEN r.lo AND r.hi) AS new_e2_assign,
+         (SELECT COUNT(DISTINCT r.erzuo) FROM pa_rng r WHERE m.saknr_new BETWEEN r.lo AND r.hi) AS new_e2_assign_cnt,
+         m.ifrs18_cat
+    FROM mp m
+    LEFT OUTER JOIN skat xo ON xo.mandt = '100' AND xo.spras = '3' AND xo.ktopl = '1000' AND xo.saknr = m.saknr_old
+    LEFT OUTER JOIN csku uo ON uo.mandt = '100' AND uo.spras = '3' AND uo.ktopl = '1000' AND uo.kstar = m.saknr_old
+    LEFT OUTER JOIN cskb bo ON bo.mandt = '100' AND bo.kokrs = '1000' AND bo.kstar = m.saknr_old AND bo.datbi = '99991231'
+    LEFT OUTER JOIN skat xn ON xn.mandt = '100' AND xn.spras = '3' AND xn.ktopl = '1000' AND xn.saknr = m.saknr_new
+    LEFT OUTER JOIN csku un ON un.mandt = '100' AND un.spras = '3' AND un.ktopl = '1000' AND un.kstar = m.saknr_new
+    LEFT OUTER JOIN cskb bn ON bn.mandt = '100' AND bn.kokrs = '1000' AND bn.kstar = m.saknr_new AND bn.datbi = '99991231'
+) X
+ORDER BY saknr_old, saknr_new
+
+
+/* ===================================================================================== */
+/* [13] 매핑별 변경 대상과 조치                                                           */
+/*      new_covered = 신계정 번호가 같은 오브젝트의 범위/그룹 값 안에 이미 들어오는지        */
+/*      todo: CHECK_ONLY / CHANGE_RANGE / CHANGE_GROUP / REPLACE_ACCOUNT                  */
+/* ===================================================================================== */
+SELECT X.*,
+       CASE WHEN X.new_covered = 'X'     THEN 'CHECK_ONLY'
+            WHEN X.src_type = 'RANGE'    THEN 'CHANGE_RANGE'
+            WHEN X.src_type = 'SET'      THEN 'CHANGE_GROUP'
+            ELSE 'REPLACE_ACCOUNT' END AS todo
+  FROM (
+  WITH
+  mp AS (
+    /* ▼ 매핑 붙여넣기 (계정은 10자리 0채움, 아래 2행은 예시) */
+    SELECT '0000000001' AS saknr_old, '0000000002' AS saknr_new, 'OPERATING' AS ifrs18_cat FROM dual UNION ALL
+    SELECT '0000000003' AS saknr_old, '0000000004' AS saknr_new, 'INVESTING' AS ifrs18_cat FROM dual
+    /* ▲ 매핑 끝 */
+  ),
+  erk AS (
+    SELECT erkrs FROM tka01 WHERE mandt = '100' AND kokrs = '1000'
+  ),
+  grp AS (
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  ),
+  grp_acct AS (
+    SELECT DISTINCT g.setname, a.kstar
+      FROM grp g
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= g.valfrom
+                      AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+  ),
+  cyc AS (
+    SELECT c.tab, c.cycle, c.sdate,
+           CASE WHEN c.tab = 'CCSS' THEN 'CCA' ELSE 'PA' END AS cyc_area
+      FROM t811c c
+     WHERE c.mandt = '100'
+       AND (   (c.tab LIKE 'CE%' AND SUBSTR(c.tab, 4, 4) = (SELECT erkrs FROM erk))
+            OR (c.tab = 'CCSS' AND EXISTS (SELECT 1 FROM t811k k
+                                            WHERE k.mandt = c.mandt AND k.tab = c.tab AND k.cycle = c.cycle
+                                              AND k.sdate = c.sdate AND k.seqnr = '0000'
+                                              AND k.field = 'KOKRS' AND k.valmin = '1000')) )
+  ),
+  cyc_key AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, c.cyc_area,
+           DECODE(k.setkind, '0', 'Cycle', '1', 'SenderControl', '2', 'Sender',
+                             '4', 'ReceiverControl', '5', 'CycleSenderControl', 'Receiver') AS acct_role,
+           k.setname, k.valmin, k.valmax
+      FROM t811k k
+     INNER JOIN cyc c ON c.tab = k.tab AND c.cycle = k.cycle AND c.sdate = k.sdate
+     WHERE k.mandt = '100' AND k.field IN ('KSTAR', 'RACCT')
+  ),
+  cyc_acct AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, a.kstar,
+           'RANGE' AS src_type, ' ' AS setname
+      FROM cyc_key k
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= k.valmin
+                      AND a.kstar <= CASE WHEN TRIM(k.valmax) IS NULL THEN k.valmin ELSE k.valmax END
+     WHERE TRIM(k.setname) IS NULL AND TRIM(k.valmin) IS NOT NULL
+    UNION
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, g.kstar, 'SET', k.setname
+      FROM cyc_key k
+     INNER JOIN grp_acct g ON g.setname = k.setname
+     WHERE TRIM(k.setname) IS NOT NULL
+    UNION
+    SELECT s.tab, s.cycle, s.sdate, s.seqnr, c.cyc_area, 'AssessmentCE', s.asacc, 'ASACC', ' '
+      FROM t811s s
+     INNER JOIN cyc c ON c.tab = s.tab AND c.cycle = s.cycle AND c.sdate = s.sdate
+     WHERE s.mandt = '100' AND TRIM(s.asacc) IS NOT NULL
+  ),
+  pa_src AS (
+    SELECT g.erzuo, g.setnr, g.valmin, g.valmax
+      FROM tkb9g g
+     WHERE g.mandt = '100' AND g.ersch = 'E2' AND g.kokrs = '1000'
+    UNION ALL
+    SELECT e.erzuo, e.setnr, ' ', ' '
+      FROM tkb9e e
+     WHERE e.mandt = '100' AND e.ersch = 'E2' AND e.kokrs = '1000'
+       AND (TRIM(e.fname) IS NULL OR e.fname = 'KSTAR')
+  ),
+  pa_acct AS (
+    SELECT p.erzuo, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM pa_src p
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= p.valmin
+                      AND a.kstar <= CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION
+    SELECT p.erzuo, g.kstar, 'SET', p.setnr
+      FROM pa_src p
+     INNER JOIN grp_acct g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+  ),
+  pa_vf AS (
+    SELECT f.erzuo, MIN(f.wrtfld) AS wrtfld
+      FROM tkb9f f
+     WHERE f.mandt = '100' AND f.ersch = 'E2' AND f.erkrs = (SELECT erkrs FROM erk)
+     GROUP BY f.erzuo
+  ),
+  al_acct AS (
+    SELECT e.absch, e.abzuo, 'Source' AS acct_role, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM tkb5e e
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= e.kstar_min
+                      AND a.kstar <= CASE WHEN TRIM(e.kstar_max) IS NULL THEN e.kstar_min ELSE e.kstar_max END
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR'
+       AND TRIM(e.setnr) IS NULL AND TRIM(e.kstar_min) IS NOT NULL
+    UNION
+    SELECT e.absch, e.abzuo, 'Source', g.kstar, 'SET', e.setnr
+      FROM tkb5e e
+     INNER JOIN grp_acct g ON g.setname = e.setnr
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR' AND TRIM(e.setnr) IS NOT NULL
+    UNION
+    SELECT r.absch, r.abzuo, 'SettlementCE/' || r.emtyp, r.kstar, 'TKB6', ' '
+      FROM tkb6 r
+     WHERE r.mandt = '100' AND r.kokrs = '1000' AND TRIM(r.kstar) IS NOT NULL
+  ),
+  use_all AS (
+    SELECT kstar, 'CYCLE' AS usage_area, cycle AS obj_id, seqnr AS obj_sub, acct_role,
+           cyc_area AS extra, src_type, setname AS setnr, sdate AS valid_from
+      FROM cyc_acct
+    UNION ALL
+    SELECT p.kstar, 'PATS', 'E2', p.erzuo, 'Source', NVL(v.wrtfld, ' '), p.src_type, p.setnr, '00000000'
+      FROM pa_acct p
+      LEFT OUTER JOIN pa_vf v ON v.erzuo = p.erzuo
+    UNION ALL
+    SELECT kstar, 'ALLOC', absch, abzuo, acct_role, ' ', src_type, setnr, '00000000'
+      FROM al_acct
+    UNION ALL
+    SELECT kstar, 'GROUP', setname, ' ', 'GroupMember', ' ', 'SET', setname, '00000000'
+      FROM grp_acct
+  ),
+  rng AS (
+    SELECT 'CYCLE' AS usage_area, k.cycle AS obj_id, k.seqnr AS obj_sub, k.acct_role, k.sdate AS valid_from,
+           k.valmin AS lo, CASE WHEN TRIM(k.valmax) IS NULL THEN k.valmin ELSE k.valmax END AS hi
+      FROM cyc_key k
+     WHERE TRIM(k.setname) IS NULL AND TRIM(k.valmin) IS NOT NULL
+    UNION ALL
+    SELECT 'CYCLE', k.cycle, k.seqnr, k.acct_role, k.sdate,
+           g.valfrom, CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM cyc_key k
+     INNER JOIN grp g ON g.setname = k.setname
+     WHERE TRIM(k.setname) IS NOT NULL
+    UNION ALL
+    SELECT 'PATS', 'E2', p.erzuo, 'Source', '00000000',
+           p.valmin, CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END
+      FROM pa_src p
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION ALL
+    SELECT 'PATS', 'E2', p.erzuo, 'Source', '00000000',
+           g.valfrom, CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM pa_src p
+     INNER JOIN grp g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+    UNION ALL
+    SELECT 'ALLOC', e.absch, e.abzuo, 'Source', '00000000',
+           e.kstar_min, CASE WHEN TRIM(e.kstar_max) IS NULL THEN e.kstar_min ELSE e.kstar_max END
+      FROM tkb5e e
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR'
+       AND TRIM(e.setnr) IS NULL AND TRIM(e.kstar_min) IS NOT NULL
+    UNION ALL
+    SELECT 'ALLOC', e.absch, e.abzuo, 'Source', '00000000',
+           g.valfrom, CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM tkb5e e
+     INNER JOIN grp g ON g.setname = e.setnr
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR' AND TRIM(e.setnr) IS NOT NULL
+    UNION ALL
+    SELECT 'GROUP', g.setname, ' ', 'GroupMember', '00000000',
+           g.valfrom, CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM grp g
+  )
+  SELECT m.saknr_old, NVL(xo.txt20, uo.ktext) AS old_text,
+         m.saknr_new, NVL(xn.txt20, un.ktext) AS new_text, m.ifrs18_cat,
+         u.usage_area, u.obj_id, u.obj_sub, u.acct_role, u.extra, u.src_type, u.setnr, u.valid_from,
+         CASE WHEN EXISTS (SELECT 1 FROM rng r
+                            WHERE r.usage_area = u.usage_area AND r.obj_id = u.obj_id
+                              AND r.obj_sub = u.obj_sub AND r.acct_role = u.acct_role
+                              AND r.valid_from = u.valid_from
+                              AND m.saknr_new BETWEEN r.lo AND r.hi)
+              THEN 'X' ELSE ' ' END AS new_covered
+    FROM mp m
+   INNER JOIN use_all u ON u.kstar = m.saknr_old
+    LEFT OUTER JOIN skat xo ON xo.mandt = '100' AND xo.spras = '3' AND xo.ktopl = '1000' AND xo.saknr = m.saknr_old
+    LEFT OUTER JOIN csku uo ON uo.mandt = '100' AND uo.spras = '3' AND uo.ktopl = '1000' AND uo.kstar = m.saknr_old
+    LEFT OUTER JOIN skat xn ON xn.mandt = '100' AND xn.spras = '3' AND xn.ktopl = '1000' AND xn.saknr = m.saknr_new
+    LEFT OUTER JOIN csku un ON un.mandt = '100' AND un.spras = '3' AND un.ktopl = '1000' AND un.kstar = m.saknr_new
+) X
+ORDER BY saknr_old, usage_area, obj_id, obj_sub
+
+
+/* ===================================================================================== */
+/* [14] 누락 점검(GAP)                                                                   */
+/*   INFO_NEW_GL_MISSING   신계정이 COA 1000 에 없음(QAS 에선 정상일 수 있음)               */
+/*   NEW_NOT_IN_BUKRS      COA 에는 있으나 회사 1000 에 미확장(SKB1)                         */
+/*   NEW_CE_MISSING        구계정은 원가요소인데 신계정은 원가요소 없음(CSKB)                 */
+/*   CE_CATEGORY_DIFF      구/신 원가요소 범주 다름 (obj_id=구, obj_sub=신)                  */
+/*   NEW_NOT_IN_CO_CONFIG  구계정은 CO 설정(사이클/E2/배부구조)에 있는데 신계정은 범위 밖      */
+/*   NEW_NOT_IN_E2         구계정은 E2 소스에 있는데 신계정은 E2 범위 밖 (PA 로 안 넘어감)    */
+/*   E2_DIFF_ASSIGN        구/신 계정이 다른 E2 할당 → 값필드가 바뀜                         */
+/*   E2_MULTI_ASSIGN       한 계정이 E2 할당 2개 이상에 걸림 (사이클 실행 오류 원인)          */
+/*   E2_NO_VALUE_FIELD     값필드가 없는 E2 할당                                           */
+/* ===================================================================================== */
+SELECT * FROM (
+  WITH
+  mp AS (
+    /* ▼ 매핑 붙여넣기 (계정은 10자리 0채움, 아래 2행은 예시) */
+    SELECT '0000000001' AS saknr_old, '0000000002' AS saknr_new, 'OPERATING' AS ifrs18_cat FROM dual UNION ALL
+    SELECT '0000000003' AS saknr_old, '0000000004' AS saknr_new, 'INVESTING' AS ifrs18_cat FROM dual
+    /* ▲ 매핑 끝 */
+  ),
+  erk AS (
+    SELECT erkrs FROM tka01 WHERE mandt = '100' AND kokrs = '1000'
+  ),
+  grp AS (
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setleaf l ON l.mandt = h.mandt AND l.setclass = h.setclass
+                         AND l.subclass = h.subclass AND l.setname = h.setname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+    UNION ALL
+    SELECT h.setname, l.valfrom, l.valto
+      FROM setheader h
+     INNER JOIN setnode n ON n.mandt = h.mandt AND n.setclass = h.setclass
+                         AND n.subclass = h.subclass AND n.setname = h.setname
+     INNER JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                         AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+     WHERE h.mandt = '100' AND h.setclass = '0102' AND h.subclass = '1000' AND l.valsign = 'I'
+  ),
+  grp_acct AS (
+    SELECT DISTINCT g.setname, a.kstar
+      FROM grp g
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= g.valfrom
+                      AND a.kstar <= CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+  ),
+  cyc AS (
+    SELECT c.tab, c.cycle, c.sdate,
+           CASE WHEN c.tab = 'CCSS' THEN 'CCA' ELSE 'PA' END AS cyc_area
+      FROM t811c c
+     WHERE c.mandt = '100'
+       AND (   (c.tab LIKE 'CE%' AND SUBSTR(c.tab, 4, 4) = (SELECT erkrs FROM erk))
+            OR (c.tab = 'CCSS' AND EXISTS (SELECT 1 FROM t811k k
+                                            WHERE k.mandt = c.mandt AND k.tab = c.tab AND k.cycle = c.cycle
+                                              AND k.sdate = c.sdate AND k.seqnr = '0000'
+                                              AND k.field = 'KOKRS' AND k.valmin = '1000')) )
+  ),
+  cyc_key AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, c.cyc_area,
+           DECODE(k.setkind, '0', 'Cycle', '1', 'SenderControl', '2', 'Sender',
+                             '4', 'ReceiverControl', '5', 'CycleSenderControl', 'Receiver') AS acct_role,
+           k.setname, k.valmin, k.valmax
+      FROM t811k k
+     INNER JOIN cyc c ON c.tab = k.tab AND c.cycle = k.cycle AND c.sdate = k.sdate
+     WHERE k.mandt = '100' AND k.field IN ('KSTAR', 'RACCT')
+  ),
+  cyc_acct AS (
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, a.kstar,
+           'RANGE' AS src_type, ' ' AS setname
+      FROM cyc_key k
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= k.valmin
+                      AND a.kstar <= CASE WHEN TRIM(k.valmax) IS NULL THEN k.valmin ELSE k.valmax END
+     WHERE TRIM(k.setname) IS NULL AND TRIM(k.valmin) IS NOT NULL
+    UNION
+    SELECT k.tab, k.cycle, k.sdate, k.seqnr, k.cyc_area, k.acct_role, g.kstar, 'SET', k.setname
+      FROM cyc_key k
+     INNER JOIN grp_acct g ON g.setname = k.setname
+     WHERE TRIM(k.setname) IS NOT NULL
+    UNION
+    SELECT s.tab, s.cycle, s.sdate, s.seqnr, c.cyc_area, 'AssessmentCE', s.asacc, 'ASACC', ' '
+      FROM t811s s
+     INNER JOIN cyc c ON c.tab = s.tab AND c.cycle = s.cycle AND c.sdate = s.sdate
+     WHERE s.mandt = '100' AND TRIM(s.asacc) IS NOT NULL
+  ),
+  pa_src AS (
+    SELECT g.erzuo, g.setnr, g.valmin, g.valmax
+      FROM tkb9g g
+     WHERE g.mandt = '100' AND g.ersch = 'E2' AND g.kokrs = '1000'
+    UNION ALL
+    SELECT e.erzuo, e.setnr, ' ', ' '
+      FROM tkb9e e
+     WHERE e.mandt = '100' AND e.ersch = 'E2' AND e.kokrs = '1000'
+       AND (TRIM(e.fname) IS NULL OR e.fname = 'KSTAR')
+  ),
+  pa_acct AS (
+    SELECT p.erzuo, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM pa_src p
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= p.valmin
+                      AND a.kstar <= CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION
+    SELECT p.erzuo, g.kstar, 'SET', p.setnr
+      FROM pa_src p
+     INNER JOIN grp_acct g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+  ),
+  pa_vf AS (
+    SELECT f.erzuo, MIN(f.wrtfld) AS wrtfld
+      FROM tkb9f f
+     WHERE f.mandt = '100' AND f.ersch = 'E2' AND f.erkrs = (SELECT erkrs FROM erk)
+     GROUP BY f.erzuo
+  ),
+  al_acct AS (
+    SELECT e.absch, e.abzuo, 'Source' AS acct_role, a.kstar, 'RANGE' AS src_type, ' ' AS setnr
+      FROM tkb5e e
+     INNER JOIN cska a ON a.mandt = '100' AND a.ktopl = '1000'
+                      AND a.kstar >= e.kstar_min
+                      AND a.kstar <= CASE WHEN TRIM(e.kstar_max) IS NULL THEN e.kstar_min ELSE e.kstar_max END
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR'
+       AND TRIM(e.setnr) IS NULL AND TRIM(e.kstar_min) IS NOT NULL
+    UNION
+    SELECT e.absch, e.abzuo, 'Source', g.kstar, 'SET', e.setnr
+      FROM tkb5e e
+     INNER JOIN grp_acct g ON g.setname = e.setnr
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR' AND TRIM(e.setnr) IS NOT NULL
+    UNION
+    SELECT r.absch, r.abzuo, 'SettlementCE/' || r.emtyp, r.kstar, 'TKB6', ' '
+      FROM tkb6 r
+     WHERE r.mandt = '100' AND r.kokrs = '1000' AND TRIM(r.kstar) IS NOT NULL
+  ),
+  use_all AS (
+    SELECT kstar, 'CYCLE' AS usage_area, cycle AS obj_id, seqnr AS obj_sub, acct_role,
+           cyc_area AS extra, src_type, setname AS setnr, sdate AS valid_from
+      FROM cyc_acct
+    UNION ALL
+    SELECT p.kstar, 'PATS', 'E2', p.erzuo, 'Source', NVL(v.wrtfld, ' '), p.src_type, p.setnr, '00000000'
+      FROM pa_acct p
+      LEFT OUTER JOIN pa_vf v ON v.erzuo = p.erzuo
+    UNION ALL
+    SELECT kstar, 'ALLOC', absch, abzuo, acct_role, ' ', src_type, setnr, '00000000'
+      FROM al_acct
+    UNION ALL
+    SELECT kstar, 'GROUP', setname, ' ', 'GroupMember', ' ', 'SET', setname, '00000000'
+      FROM grp_acct
+  ),
+  rng AS (
+    SELECT 'CYCLE' AS usage_area, k.cycle AS obj_id, k.seqnr AS obj_sub,
+           k.valmin AS lo, CASE WHEN TRIM(k.valmax) IS NULL THEN k.valmin ELSE k.valmax END AS hi
+      FROM cyc_key k
+     WHERE TRIM(k.setname) IS NULL AND TRIM(k.valmin) IS NOT NULL
+    UNION ALL
+    SELECT 'CYCLE', k.cycle, k.seqnr,
+           g.valfrom, CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM cyc_key k
+     INNER JOIN grp g ON g.setname = k.setname
+     WHERE TRIM(k.setname) IS NOT NULL
+    UNION ALL
+    SELECT 'PATS', 'E2', p.erzuo,
+           p.valmin, CASE WHEN TRIM(p.valmax) IS NULL THEN p.valmin ELSE p.valmax END
+      FROM pa_src p
+     WHERE TRIM(p.setnr) IS NULL AND TRIM(p.valmin) IS NOT NULL
+    UNION ALL
+    SELECT 'PATS', 'E2', p.erzuo,
+           g.valfrom, CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM pa_src p
+     INNER JOIN grp g ON g.setname = p.setnr
+     WHERE TRIM(p.setnr) IS NOT NULL
+    UNION ALL
+    SELECT 'ALLOC', e.absch, e.abzuo,
+           e.kstar_min, CASE WHEN TRIM(e.kstar_max) IS NULL THEN e.kstar_min ELSE e.kstar_max END
+      FROM tkb5e e
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR'
+       AND TRIM(e.setnr) IS NULL AND TRIM(e.kstar_min) IS NOT NULL
+    UNION ALL
+    SELECT 'ALLOC', e.absch, e.abzuo,
+           g.valfrom, CASE WHEN TRIM(g.valto) IS NULL THEN g.valfrom ELSE g.valto END
+      FROM tkb5e e
+     INNER JOIN grp g ON g.setname = e.setnr
+     WHERE e.mandt = '100' AND e.kokrs = '1000' AND e.fname = 'KSTAR' AND TRIM(e.setnr) IS NOT NULL
+  )
+  SELECT 'INFO_NEW_GL_MISSING' AS gap_type, m.saknr_new, m.saknr_old, ' ' AS obj_id, ' ' AS obj_sub,
+         'New account not in chart of accounts 1000' AS gap_text
+    FROM mp m
+   WHERE NOT EXISTS (SELECT 1 FROM ska1 a WHERE a.mandt = '100' AND a.ktopl = '1000' AND a.saknr = m.saknr_new)
+  UNION ALL
+  SELECT 'NEW_NOT_IN_BUKRS', m.saknr_new, m.saknr_old, ' ', ' ',
+         'New account not extended to company code 1000 (SKB1)'
+    FROM mp m
+   WHERE EXISTS     (SELECT 1 FROM ska1 a WHERE a.mandt = '100' AND a.ktopl = '1000' AND a.saknr = m.saknr_new)
+     AND NOT EXISTS (SELECT 1 FROM skb1 s WHERE s.mandt = '100' AND s.bukrs = '1000' AND s.saknr = m.saknr_new)
+  UNION ALL
+  SELECT 'NEW_CE_MISSING', m.saknr_new, m.saknr_old, ' ', ' ',
+         'Old account is a cost element in CO area 1000, new account is not (CSKB)'
+    FROM mp m
+   WHERE EXISTS     (SELECT 1 FROM cskb b WHERE b.mandt = '100' AND b.kokrs = '1000'
+                        AND b.kstar = m.saknr_old AND b.datbi = '99991231')
+     AND NOT EXISTS (SELECT 1 FROM cskb b WHERE b.mandt = '100' AND b.kokrs = '1000'
+                        AND b.kstar = m.saknr_new AND b.datbi = '99991231')
+  UNION ALL
+  SELECT 'CE_CATEGORY_DIFF', m.saknr_new, m.saknr_old, bo.katyp, bn.katyp,
+         'Cost element category differs (obj_id=old, obj_sub=new)'
+    FROM mp m
+   INNER JOIN cskb bo ON bo.mandt = '100' AND bo.kokrs = '1000' AND bo.kstar = m.saknr_old AND bo.datbi = '99991231'
+   INNER JOIN cskb bn ON bn.mandt = '100' AND bn.kokrs = '1000' AND bn.kstar = m.saknr_new AND bn.datbi = '99991231'
+   WHERE bo.katyp <> bn.katyp
+  UNION ALL
+  SELECT 'NEW_NOT_IN_CO_CONFIG', m.saknr_new, m.saknr_old, u.usage_area, u.obj_id,
+         'Old account is in this CO object, new account is outside its ranges'
+    FROM mp m
+   INNER JOIN (SELECT DISTINCT kstar, usage_area, obj_id, obj_sub FROM use_all
+                WHERE usage_area IN ('CYCLE', 'ALLOC')) u ON u.kstar = m.saknr_old
+   WHERE NOT EXISTS (SELECT 1 FROM rng r
+                      WHERE r.usage_area = u.usage_area AND r.obj_id = u.obj_id AND r.obj_sub = u.obj_sub
+                        AND m.saknr_new BETWEEN r.lo AND r.hi)
+  UNION ALL
+  SELECT 'NEW_NOT_IN_E2', m.saknr_new, m.saknr_old, 'E2', MIN(p.erzuo),
+         'Old account flows to PA via E2, new account is outside all E2 ranges'
+    FROM mp m
+   INNER JOIN pa_acct p ON p.kstar = m.saknr_old
+   WHERE NOT EXISTS (SELECT 1 FROM rng r WHERE r.usage_area = 'PATS' AND m.saknr_new BETWEEN r.lo AND r.hi)
+   GROUP BY m.saknr_new, m.saknr_old
+  UNION ALL
+  SELECT DISTINCT 'E2_DIFF_ASSIGN', m.saknr_new, m.saknr_old, po.erzuo, r.obj_sub,
+         'Old/new account in different E2 assignments: value field changes (obj_id=old, obj_sub=new)'
+    FROM mp m
+   INNER JOIN pa_acct po ON po.kstar = m.saknr_old
+   INNER JOIN rng r      ON r.usage_area = 'PATS' AND m.saknr_new BETWEEN r.lo AND r.hi
+   WHERE r.obj_sub <> po.erzuo
+  UNION ALL
+  SELECT 'E2_MULTI_ASSIGN', m.saknr_new, ' ', 'E2', MIN(r.obj_sub) || '/' || MAX(r.obj_sub),
+         'New account falls into more than one E2 assignment'
+    FROM mp m
+   INNER JOIN rng r ON r.usage_area = 'PATS' AND m.saknr_new BETWEEN r.lo AND r.hi
+   GROUP BY m.saknr_new
+  HAVING COUNT(DISTINCT r.obj_sub) > 1
+  UNION ALL
+  SELECT 'E2_MULTI_ASSIGN', p.kstar, ' ', 'E2', MIN(p.erzuo) || '/' || MAX(p.erzuo),
+         'Existing cost element is in more than one E2 assignment'
+    FROM pa_acct p
+   GROUP BY p.kstar
+  HAVING COUNT(DISTINCT p.erzuo) > 1
+  UNION ALL
+  SELECT 'E2_NO_VALUE_FIELD', ' ', ' ', 'E2', c.erzuo,
+         'E2 assignment has no value field (TKB9F)'
+    FROM tkb9c c
+   WHERE c.mandt = '100' AND c.ersch = 'E2'
+     AND NOT EXISTS (SELECT 1 FROM pa_vf v WHERE v.erzuo = c.erzuo)
+) X
+ORDER BY gap_type, saknr_new
