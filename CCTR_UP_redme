@@ -1,0 +1,6 @@
+SE41 작업 (약 3분, 한 번만)
+복사: SE41 → 프로그램 SAPLKKBL, 상태 STANDARD_FULLSCREEN → 메뉴 상태 → 복사 → 대상 프로그램 ZCCTR_UPLOAD01, 상태 ZSTANDARD
+버튼 추가: ZCCTR_UPLOAD01 / ZSTANDARD를 변경 모드로 엽니다.
+응용 프로그램 도구모음 빈 칸에 ZSAVE 입력 → 정적 텍스트 선택, 텍스트 저장, 아이콘 ICON_SYSTEM_SAVE, 기능키는 비어 있는 키 지정(예: Shift+F1)
+표준 도구모음의 저장(디스크) 칸에도 ZSAVE를 입력하면 Ctrl+S로도 저장됩니다.
+활성화: 활성화한 뒤 프로그램과 같은 Transport 요청에 담습니다.
