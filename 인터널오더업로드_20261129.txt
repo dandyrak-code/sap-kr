@@ -1,0 +1,825 @@
+*&---------------------------------------------------------------------*
+*& Report ZIORD_UPLOAD01
+*&---------------------------------------------------------------------*
+*& 인터널 오더 엑셀 업로드 (생성)
+*&
+*& - 대상   : SAP ECC 6.0 (Classic ABAP 문법)
+*&            Z 사전객체 / 화면 / 메시지클래스 / 텍스트요소 없음
+*&            GUI Status 는 ZCCTR_UPLOAD01 의 ZSTANDARD(저장 ZSAVE) 를 같이 사용
+*&            → 두 프로그램을 같은 Transport 로 운송할 것
+*& - 엑셀   : 1행 헤더, 2행부터 데이터, A~H 열 순서 고정
+*&            BUKRS GSBER AUART AUFNR KTEXT SCOPE PRCTR 통계용
+*&            1행 헤더가 위 이름과 다르면 다른 양식으로 보고 중단
+*&            BUKRS 앞 '*' 행(양식 예시 행)은 업로드 제외
+*& - 오더번호(AUFNR)
+*&            외부채번 오더유형 : 필수 / 내부채번 오더유형 : 공란(자동 채번)
+*&            이미 있는 오더, 파일 안 중복은 오류 (생성 전용, 변경 없음)
+*& - 스코프(SCOPE): OC 간접비 / IV 투자 / PR 생산 / PA 수익성분석
+*&            공란이면 오더유형의 기본 스코프
+*& - 통계용(H열): X = 통계 오더(AUFK-ASTKZ), 공란 = 일반 오더
+*& - 통화 등 레이아웃에 없는 필드는 BAPI 기본값(관리회계영역 통화 등)
+*& - 신호등 : 빨강 = 오류(필수값 누락, 마스터 불일치, BAPI 사전검증 오류)
+*&            초록 = 저장 가능 또는 저장 완료
+*& - 저장   : ALV 툴바의 [저장] 버튼(기능코드 ZSAVE). 미저장 행이 모두 초록일 때만 실행
+*&            행 단위로 BAPI_INTERNALORDER_CREATE + COMMIT
+*&---------------------------------------------------------------------*
+*& v1.0  2026-11-29  최초 작성 (ZCCTR_UPLOAD01 v1.6 구조)
+*& v1.1  2026-11-29  H열 통계용(X) 추가 → BAPI I_MASTER_DATB-STATISTICAL
+*& v1.2  2026-11-29  H열 헤더 '통계용', 체크박스 문구 '기준정보 점검 후 저장'(동작 동일)
+*&---------------------------------------------------------------------*
+REPORT ziord_upload01 LINE-SIZE 255.
+
+TYPE-POOLS: slis.
+
+TABLES: sscrfields.
+
+*----------------------------------------------------------------------*
+* 타입
+*----------------------------------------------------------------------*
+TYPES: BEGIN OF ty_raw,                      "엑셀 원본 (A~H 열 순서)
+         bukrs(50) TYPE c,
+         gsber(50) TYPE c,
+         auart(50) TYPE c,
+         aufnr(50) TYPE c,
+         ktext(50) TYPE c,
+         scope(50) TYPE c,
+         prctr(50) TYPE c,
+         astkz(50) TYPE c,                   "H 통계용 (X 또는 공란)
+       END OF ty_raw.
+
+TYPES: BEGIN OF ty_data,
+         light TYPE c LENGTH 1,              "1 빨강 / 3 초록
+         rowno TYPE i,                       "엑셀 행번호
+         bukrs TYPE aufk-bukrs,
+         kokrs TYPE aufk-kokrs,
+         gsber TYPE aufk-gsber,
+         auart TYPE aufk-auart,
+         aufnr TYPE aufk-aufnr,              "저장 후 생성된 오더번호
+         ktext TYPE aufk-ktext,
+         scope TYPE aufk-scope,
+         prctr TYPE aufk-prctr,
+         astkz TYPE aufk-astkz,              "X = 통계 오더
+         done  TYPE c LENGTH 1,              "저장 완료
+         msg   TYPE bapi_msg,
+       END OF ty_data.
+
+*----------------------------------------------------------------------*
+* 데이터
+*----------------------------------------------------------------------*
+DATA: gt_data  TYPE STANDARD TABLE OF ty_data,
+      gt_fcat  TYPE slis_t_fieldcat_alv,
+      gs_layo  TYPE slis_layout_alv,
+      gv_kokrs TYPE tka02-kokrs,
+      gv_stop  TYPE c LENGTH 1.              "엑셀 읽기 중단(메시지 이미 표시)
+
+CONSTANTS: gc_red TYPE c VALUE '1',
+           gc_grn TYPE c VALUE '3'.
+
+*----------------------------------------------------------------------*
+* 선택화면 (텍스트는 INITIALIZATION 에서 채움 → 텍스트요소 불필요)
+*----------------------------------------------------------------------*
+SELECTION-SCREEN FUNCTION KEY 1.             "양식 다운로드
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE gv_tb1.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c00 FOR FIELD p_bukrs.
+PARAMETERS p_bukrs TYPE t001-bukrs MEMORY ID buk.   "실행 시 필수
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c01 FOR FIELD p_file.
+PARAMETERS p_file TYPE rlgrap-filename VISIBLE LENGTH 45.  "필수 점검은 실행 시에만
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK b1.
+
+SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE gv_tb2.
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS p_test AS CHECKBOX DEFAULT 'X'.
+SELECTION-SCREEN COMMENT 3(60) gv_c02 FOR FIELD p_test.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK b2.
+
+*----------------------------------------------------------------------*
+INITIALIZATION.
+*----------------------------------------------------------------------*
+  gv_tb1 = '업로드'.
+  gv_c00 = '회사코드 (필수)'.
+  gv_c01 = '엑셀 파일 (.xls/.xlsx)'.
+  gv_tb2 = '검증 옵션'.
+  gv_c02 = '기준정보 점검 후 저장'.        "BAPI 사전검증(저장은 [저장] 버튼)
+  sscrfields-functxt_01 = '양식 다운로드'.
+
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_file.
+*----------------------------------------------------------------------*
+  PERFORM f4_file.
+
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN.
+*----------------------------------------------------------------------*
+  CASE sscrfields-ucomm.
+    WHEN 'FC01'.                             "양식 다운로드: 파일 경로 없어도 동작
+      PERFORM download_template.
+    WHEN 'ONLI' OR 'PRIN' OR 'SJOB'.         "실행할 때만 회사코드·파일 필수
+      IF p_bukrs IS INITIAL.
+        MESSAGE '회사코드를 입력하세요.' TYPE 'E'.
+      ENDIF.
+      SELECT SINGLE bukrs FROM t001 INTO p_bukrs WHERE bukrs = p_bukrs.
+      IF sy-subrc <> 0.
+        MESSAGE '존재하지 않는 회사코드입니다.' TYPE 'E'.
+      ENDIF.
+      CLEAR gv_kokrs.
+      SELECT kokrs FROM tka02 INTO gv_kokrs UP TO 1 ROWS
+        WHERE bukrs = p_bukrs.
+      ENDSELECT.
+      IF sy-subrc <> 0.
+        MESSAGE '회사코드가 관리회계영역에 할당되어 있지 않습니다.' TYPE 'E'.
+      ENDIF.
+      IF p_file IS INITIAL.
+        MESSAGE '업로드할 엑셀 파일을 선택하세요.' TYPE 'E'.
+      ENDIF.
+  ENDCASE.
+
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+*----------------------------------------------------------------------*
+  PERFORM upload_excel.
+  IF gv_stop = 'X'.                          "읽기 실패/양식 불일치 메시지 유지
+    LEAVE LIST-PROCESSING.
+  ENDIF.
+  IF gt_data IS INITIAL.
+    MESSAGE '업로드할 데이터가 없습니다. 파일 경로와 시트(첫 번째 시트)를 확인하세요.'
+            TYPE 'S' DISPLAY LIKE 'E'.
+    LEAVE LIST-PROCESSING.
+  ENDIF.
+  PERFORM validate.
+  PERFORM display_alv.
+
+*&---------------------------------------------------------------------*
+*& 파일 선택
+*&---------------------------------------------------------------------*
+FORM f4_file.
+  DATA: lt_file TYPE filetable,
+        ls_file TYPE file_table,
+        lv_rc   TYPE i.
+
+  CALL METHOD cl_gui_frontend_services=>file_open_dialog
+    EXPORTING
+      window_title = '인터널 오더 업로드 파일'
+      file_filter  = 'Excel (*.xls;*.xlsx)|*.xls;*.xlsx'
+    CHANGING
+      file_table   = lt_file
+      rc           = lv_rc
+    EXCEPTIONS
+      OTHERS       = 1.
+  IF sy-subrc = 0.
+    READ TABLE lt_file INTO ls_file INDEX 1.
+    IF sy-subrc = 0.
+      p_file = ls_file-filename.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 양식 다운로드 (헤더 1행, 탭 구분 .xls → 엑셀에서 열어 .xlsx 로 저장해도 됨)
+*& UTF-16LE + BOM 으로 저장 → 로그온 언어와 관계없이 한글 정상
+*&---------------------------------------------------------------------*
+FORM download_template.
+  DATA: lt_txt  TYPE STANDARD TABLE OF string,
+        lv_line TYPE string,
+        lv_tab  TYPE c,
+        lv_file TYPE string,
+        lv_path TYPE string,
+        lv_full TYPE string,
+        lv_act  TYPE i,
+        lv_dflt TYPE string,
+        lv_bukr TYPE string,
+        lv_aufn TYPE aufk-aufnr,
+        lv_prct TYPE aufk-prctr,
+        ls_aufk TYPE aufk.
+
+  lv_tab = cl_abap_char_utilities=>horizontal_tab.
+  CONCATENATE 'BUKRS' 'GSBER' 'AUART' 'AUFNR' 'KTEXT' 'SCOPE' 'PRCTR' '통계용'
+         INTO lv_line SEPARATED BY lv_tab.
+  APPEND lv_line TO lt_txt.
+
+* 예시 1행: AUFK 의 실제 인터널 오더 1건
+*  - 회사코드가 입력돼 있으면 그 회사코드에서, 없으면 아무 회사코드에서 1건
+*  - BUKRS 앞에 '*' 를 붙여 두며, '*' 로 시작하는 행은 업로드에서 제외
+  IF p_bukrs IS NOT INITIAL.
+    SELECT * FROM aufk INTO ls_aufk UP TO 1 ROWS
+      WHERE autyp = '01' AND bukrs = p_bukrs
+      ORDER BY aufnr.
+    ENDSELECT.
+  ELSE.
+    SELECT * FROM aufk INTO ls_aufk UP TO 1 ROWS
+      WHERE autyp = '01'
+      ORDER BY aufnr.
+    ENDSELECT.
+  ENDIF.
+
+  IF sy-subrc = 0.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_OUTPUT'
+      EXPORTING input  = ls_aufk-aufnr
+      IMPORTING output = lv_aufn.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_OUTPUT'
+      EXPORTING input  = ls_aufk-prctr
+      IMPORTING output = lv_prct.
+    CONCATENATE '*' ls_aufk-bukrs INTO lv_bukr.
+    CONCATENATE lv_bukr ls_aufk-gsber ls_aufk-auart lv_aufn
+                ls_aufk-ktext ls_aufk-scope lv_prct ls_aufk-astkz
+           INTO lv_line SEPARATED BY lv_tab.
+  ELSE.
+    CONCATENATE '*1000' '1000' '0100' '' '예시 오더' 'OC' 'P1000' ''
+           INTO lv_line SEPARATED BY lv_tab.
+  ENDIF.
+  APPEND lv_line TO lt_txt.
+
+* 파일명 중복 방지: ZIORD_UPLOAD01_TEMPLATE_HHMMSS.xls
+  CONCATENATE 'ZIORD_UPLOAD01_TEMPLATE_' sy-uzeit '.xls' INTO lv_dflt.
+
+  CALL METHOD cl_gui_frontend_services=>file_save_dialog
+    EXPORTING
+      default_file_name = lv_dflt
+      default_extension = 'xls'
+    CHANGING
+      filename          = lv_file
+      path              = lv_path
+      fullpath          = lv_full
+      user_action       = lv_act
+    EXCEPTIONS
+      OTHERS            = 1.
+  IF sy-subrc <> 0 OR lv_act <> cl_gui_frontend_services=>action_ok.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'GUI_DOWNLOAD'
+    EXPORTING
+      filename  = lv_full
+      filetype  = 'ASC'
+      codepage  = '4103'                     "UTF-16LE
+      write_bom = 'X'
+    TABLES
+      data_tab  = lt_txt
+    EXCEPTIONS
+      OTHERS    = 1.
+  IF sy-subrc = 0.
+    MESSAGE '양식을 저장했습니다.' TYPE 'S'.
+  ELSE.
+    MESSAGE '양식 저장에 실패했습니다.' TYPE 'S' DISPLAY LIKE 'E'.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 엑셀 읽기 (1행 헤더 점검 후 2행부터, A~H 열)
+*&---------------------------------------------------------------------*
+FORM upload_excel.
+  DATA: lt_cell TYPE STANDARD TABLE OF alsmex_tabline,
+        ls_cell TYPE alsmex_tabline,
+        ls_raw  TYPE ty_raw,
+        ls_hdr  TYPE ty_raw,
+        lv_hval TYPE c LENGTH 50,
+        lv_row  TYPE i,
+        lv_col  TYPE i.
+  FIELD-SYMBOLS <lv_val> TYPE any.
+
+  CLEAR gv_stop.
+
+  CALL FUNCTION 'ALSM_EXCEL_TO_INTERNAL_TABLE'
+    EXPORTING
+      filename                = p_file
+      i_begin_col             = 1
+      i_begin_row             = 1
+      i_end_col               = 8
+      i_end_row               = 9999
+    TABLES
+      intern                  = lt_cell
+    EXCEPTIONS
+      inconsistent_parameters = 1
+      upload_ole              = 2
+      OTHERS                  = 3.
+  IF sy-subrc <> 0.
+    MESSAGE '엑셀을 읽지 못했습니다. 파일이 열려 있으면 닫고 다시 실행하세요.'
+            TYPE 'S' DISPLAY LIKE 'E'.
+    gv_stop = 'X'.
+    RETURN.
+  ENDIF.
+
+* 1행 헤더 점검: BUKRS GSBER AUART AUFNR KTEXT SCOPE PRCTR 통계용
+  LOOP AT lt_cell INTO ls_cell WHERE row = 1.
+    lv_hval = ls_cell-value.
+    CONDENSE lv_hval NO-GAPS.
+    TRANSLATE lv_hval TO UPPER CASE.
+    lv_col = ls_cell-col.
+    ASSIGN COMPONENT lv_col OF STRUCTURE ls_hdr TO <lv_val>.
+    IF sy-subrc = 0.
+      <lv_val> = lv_hval.
+    ENDIF.
+  ENDLOOP.
+  IF ls_hdr-bukrs <> 'BUKRS' OR ls_hdr-gsber <> 'GSBER' OR ls_hdr-auart <> 'AUART'
+     OR ls_hdr-aufnr <> 'AUFNR' OR ls_hdr-ktext <> 'KTEXT' OR ls_hdr-scope <> 'SCOPE'
+     OR ls_hdr-prctr <> 'PRCTR' OR ls_hdr-astkz <> '통계용'.
+    MESSAGE '양식이 다릅니다. [양식 다운로드]로 받은 양식을 사용하세요. (BUKRS GSBER AUART AUFNR KTEXT SCOPE PRCTR 통계용)'
+            TYPE 'S' DISPLAY LIKE 'E'.
+    gv_stop = 'X'.
+    RETURN.
+  ENDIF.
+  DELETE lt_cell WHERE row = 1.
+
+  SORT lt_cell BY row col.
+  LOOP AT lt_cell INTO ls_cell.
+    IF ls_cell-row <> lv_row.
+      IF lv_row > 0.
+        PERFORM append_raw USING ls_raw lv_row.
+      ENDIF.
+      CLEAR ls_raw.
+      lv_row = ls_cell-row.
+    ENDIF.
+    lv_col = ls_cell-col.
+    ASSIGN COMPONENT lv_col OF STRUCTURE ls_raw TO <lv_val>.
+    IF sy-subrc = 0.
+      <lv_val> = ls_cell-value.
+    ENDIF.
+  ENDLOOP.
+  IF lv_row > 0.
+    PERFORM append_raw USING ls_raw lv_row.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 원본 1행 → 내부 형식 변환 (형식 오류는 바로 빨강)
+*&---------------------------------------------------------------------*
+FORM append_raw USING is_raw TYPE ty_raw
+                      iv_row TYPE i.
+  DATA: ls_data  TYPE ty_data,
+        lv_first TYPE c LENGTH 50.
+
+  IF is_raw IS INITIAL.
+    RETURN.                                  "빈 행 건너뜀
+  ENDIF.
+
+  lv_first = is_raw-bukrs.                   "BUKRS 가 '*' 로 시작 = 양식 예시 행
+  SHIFT lv_first LEFT DELETING LEADING space.
+  IF lv_first(1) = '*'.
+    RETURN.
+  ENDIF.
+
+  ls_data-light = gc_grn.
+  ls_data-rowno = iv_row.                    "1행부터 읽으므로 엑셀 행번호 그대로
+
+  PERFORM put USING is_raw-bukrs  4 'BUKRS' 'X' CHANGING ls_data-bukrs ls_data-msg ls_data-light.
+  PERFORM put USING is_raw-gsber  4 'GSBER' 'X' CHANGING ls_data-gsber ls_data-msg ls_data-light.
+  PERFORM put USING is_raw-auart  4 'AUART' 'X' CHANGING ls_data-auart ls_data-msg ls_data-light.
+  PERFORM put USING is_raw-aufnr 12 'AUFNR' 'X' CHANGING ls_data-aufnr ls_data-msg ls_data-light.
+  PERFORM put USING is_raw-ktext 40 'KTEXT' ' ' CHANGING ls_data-ktext ls_data-msg ls_data-light.
+  PERFORM put USING is_raw-scope  2 'SCOPE' 'X' CHANGING ls_data-scope ls_data-msg ls_data-light.
+  PERFORM put USING is_raw-prctr 10 'PRCTR' 'X' CHANGING ls_data-prctr ls_data-msg ls_data-light.
+  PERFORM put USING is_raw-astkz  1 '통계용' 'X' CHANGING ls_data-astkz ls_data-msg ls_data-light.
+
+  IF ls_data-bukrs IS INITIAL.               "엑셀 BUKRS 공란 = 선택화면 값
+    ls_data-bukrs = p_bukrs.
+  ENDIF.
+
+  IF ls_data-aufnr IS NOT INITIAL.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+      EXPORTING input  = ls_data-aufnr
+      IMPORTING output = ls_data-aufnr.
+  ENDIF.
+  IF ls_data-prctr IS NOT INITIAL.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+      EXPORTING input  = ls_data-prctr
+      IMPORTING output = ls_data-prctr.
+  ENDIF.
+
+  APPEND ls_data TO gt_data.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 문자 필드 정리 (앞 공백 제거, 대문자, 길이 점검)
+*&---------------------------------------------------------------------*
+FORM put USING    iv_raw   TYPE c
+                  iv_max   TYPE i
+                  iv_name  TYPE c
+                  iv_upper TYPE c
+         CHANGING cv_out   TYPE any
+                  cv_msg   TYPE bapi_msg
+                  cv_light TYPE c.
+  DATA: lv_val TYPE c LENGTH 50,
+        lv_err TYPE c LENGTH 80.
+
+  lv_val = iv_raw.
+  SHIFT lv_val LEFT DELETING LEADING space.
+  IF iv_upper = 'X'.
+    TRANSLATE lv_val TO UPPER CASE.
+  ENDIF.
+  IF strlen( lv_val ) > iv_max.
+    CONCATENATE iv_name '길이 초과' INTO lv_err SEPARATED BY space.
+    PERFORM add_err USING lv_err CHANGING cv_msg cv_light.
+  ENDIF.
+  cv_out = lv_val.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 오류 메시지 누적 + 빨강
+*&---------------------------------------------------------------------*
+FORM add_err USING    iv_txt   TYPE c
+             CHANGING cv_msg   TYPE bapi_msg
+                      cv_light TYPE c.
+  cv_light = gc_red.
+  IF cv_msg IS INITIAL.
+    cv_msg = iv_txt.
+  ELSE.
+    CONCATENATE cv_msg iv_txt INTO cv_msg SEPARATED BY ' / '.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 검증 → 신호등
+*&---------------------------------------------------------------------*
+FORM validate.
+  DATA: ls_data  TYPE ty_data,
+        ls_prev  TYPE ty_data,
+        lv_idx   TYPE i,
+        lv_pidx  TYPE i,
+        lv_ok    TYPE c,
+        lv_miss  TYPE c LENGTH 120,
+        lv_err   TYPE c LENGTH 120,
+        lv_kokrs TYPE tka02-kokrs,
+        lv_gsber TYPE tgsb-gsber,
+        lv_autyp TYPE t003o-autyp,
+        lv_numkr TYPE t003o-numkr,
+        lv_tscop TYPE t003o-scope,
+        lv_ext   TYPE nriv-externind,
+        lv_dom   TYPE dd07l-domvalue_l,
+        lv_prctr TYPE cepc-prctr,
+        lv_aufnr TYPE aufk-aufnr.
+
+* 오더번호 순으로 정렬 → 바로 앞 행과 비교해 파일 안 중복 확인
+  SORT gt_data BY aufnr rowno.
+
+  LOOP AT gt_data INTO ls_data WHERE done = space.
+    lv_idx = sy-tabix.
+
+*   1) 필수값
+    CLEAR lv_miss.
+    IF ls_data-bukrs IS INITIAL. CONCATENATE lv_miss 'BUKRS' INTO lv_miss SEPARATED BY space. ENDIF.
+    IF ls_data-gsber IS INITIAL. CONCATENATE lv_miss 'GSBER' INTO lv_miss SEPARATED BY space. ENDIF.
+    IF ls_data-auart IS INITIAL. CONCATENATE lv_miss 'AUART' INTO lv_miss SEPARATED BY space. ENDIF.
+    IF ls_data-ktext IS INITIAL. CONCATENATE lv_miss 'KTEXT' INTO lv_miss SEPARATED BY space. ENDIF.
+    IF ls_data-prctr IS INITIAL. CONCATENATE lv_miss 'PRCTR' INTO lv_miss SEPARATED BY space. ENDIF.
+    IF lv_miss IS NOT INITIAL.
+      CONCATENATE '필수값 누락:' lv_miss INTO lv_err SEPARATED BY space.
+      PERFORM add_err USING lv_err CHANGING ls_data-msg ls_data-light.
+    ENDIF.
+
+*   형식/필수 오류가 있으면 마스터 점검 생략
+    IF ls_data-light = gc_red.
+      MODIFY gt_data FROM ls_data INDEX lv_idx.
+      CONTINUE.
+    ENDIF.
+
+*   2) 회사코드 일치 / 관리회계영역
+    IF ls_data-bukrs <> p_bukrs.
+      PERFORM add_err USING '선택화면 회사코드와 다름' CHANGING ls_data-msg ls_data-light.
+    ENDIF.
+    CLEAR lv_kokrs.
+    SELECT kokrs FROM tka02 INTO lv_kokrs UP TO 1 ROWS
+      WHERE bukrs = ls_data-bukrs.
+    ENDSELECT.
+    IF sy-subrc <> 0.
+      PERFORM add_err USING '회사코드가 관리회계영역에 할당 안 됨' CHANGING ls_data-msg ls_data-light.
+    ENDIF.
+    ls_data-kokrs = lv_kokrs.
+
+*   3) 사업영역
+    SELECT SINGLE gsber FROM tgsb INTO lv_gsber WHERE gsber = ls_data-gsber.
+    IF sy-subrc <> 0.
+      PERFORM add_err USING '사업영역 없음' CHANGING ls_data-msg ls_data-light.
+    ENDIF.
+
+*   4) 오더유형 (인터널 오더 = 오더범주 01) / 채번 방식 / 기본 스코프
+    CLEAR: lv_autyp, lv_numkr, lv_tscop, lv_ext.
+    SELECT SINGLE autyp numkr scope FROM t003o INTO (lv_autyp, lv_numkr, lv_tscop)
+      WHERE auart = ls_data-auart.
+    IF sy-subrc <> 0.
+      PERFORM add_err USING '오더유형 없음' CHANGING ls_data-msg ls_data-light.
+    ELSEIF lv_autyp <> '01'.
+      PERFORM add_err USING '인터널 오더 유형 아님(오더범주 01)' CHANGING ls_data-msg ls_data-light.
+    ELSE.
+      IF lv_numkr IS NOT INITIAL.
+        SELECT externind FROM nriv INTO lv_ext UP TO 1 ROWS
+          WHERE object = 'AUFTRAG' AND nrrangenr = lv_numkr.
+        ENDSELECT.
+        IF sy-subrc = 0.
+          IF lv_ext = 'X' AND ls_data-aufnr IS INITIAL.
+            PERFORM add_err USING '외부채번 오더유형: 오더번호 필수' CHANGING ls_data-msg ls_data-light.
+          ELSEIF lv_ext IS INITIAL AND ls_data-aufnr IS NOT INITIAL.
+            PERFORM add_err USING '내부채번 오더유형: 오더번호는 비워 두세요' CHANGING ls_data-msg ls_data-light.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      IF ls_data-scope IS INITIAL.           "스코프 공란 = 오더유형 기본값
+        ls_data-scope = lv_tscop.
+      ENDIF.
+    ENDIF.
+
+*   5) 스코프 값 (OC / IV / PR / PA)
+    IF ls_data-scope IS NOT INITIAL.
+      SELECT SINGLE domvalue_l FROM dd07l INTO lv_dom
+        WHERE domname = 'SCOPE_CV' AND as4local = 'A'
+          AND domvalue_l = ls_data-scope.
+      IF sy-subrc <> 0.
+        PERFORM add_err USING '스코프 값 오류(OC/IV/PR/PA)' CHANGING ls_data-msg ls_data-light.
+      ENDIF.
+    ENDIF.
+
+*   5-1) 통계용: X 또는 공란
+    IF ls_data-astkz IS NOT INITIAL AND ls_data-astkz <> 'X'.
+      PERFORM add_err USING '통계 오더 값 오류(X 또는 공란)' CHANGING ls_data-msg ls_data-light.
+    ENDIF.
+
+*   6) 손익센터 (오늘 기준 유효)
+    IF ls_data-kokrs IS NOT INITIAL.
+      SELECT prctr FROM cepc INTO lv_prctr UP TO 1 ROWS
+        WHERE prctr = ls_data-prctr AND kokrs = ls_data-kokrs
+          AND datbi >= sy-datum AND datab <= sy-datum.
+      ENDSELECT.
+      IF sy-subrc <> 0.
+        PERFORM add_err USING '손익센터 없음(오늘 기준)' CHANGING ls_data-msg ls_data-light.
+      ENDIF.
+    ENDIF.
+
+*   7) 오더번호: 이미 있는 오더 / 파일 안 중복
+    IF ls_data-aufnr IS NOT INITIAL.
+      SELECT SINGLE aufnr FROM aufk INTO lv_aufnr WHERE aufnr = ls_data-aufnr.
+      IF sy-subrc = 0.
+        PERFORM add_err USING '이미 있는 오더번호' CHANGING ls_data-msg ls_data-light.
+      ENDIF.
+      lv_pidx = lv_idx - 1.
+      IF lv_pidx > 0.
+        READ TABLE gt_data INTO ls_prev INDEX lv_pidx.
+        IF sy-subrc = 0 AND ls_prev-aufnr = ls_data-aufnr.
+          PERFORM add_err USING '파일 안 중복 오더번호' CHANGING ls_data-msg ls_data-light.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+*   8) BAPI 사전검증 (테스트 실행, 저장 안 됨)
+    IF ls_data-light <> gc_red AND p_test = 'X'.
+      PERFORM call_bapi USING 'X' CHANGING ls_data lv_ok.
+      IF lv_ok IS INITIAL.
+        ls_data-light = gc_red.
+      ENDIF.
+    ENDIF.
+
+*   9) 정상 행 안내 문구
+    IF ls_data-light <> gc_red.
+      IF ls_data-aufnr IS INITIAL.
+        ls_data-msg = '생성 예정 (오더번호 자동 채번)'.
+      ELSE.
+        ls_data-msg = '생성 예정'.
+      ENDIF.
+    ENDIF.
+
+    MODIFY gt_data FROM ls_data INDEX lv_idx.
+  ENDLOOP.
+
+  SORT gt_data BY rowno.                     "화면은 엑셀 행 순서
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& BAPI 호출 (iv_test = 'X' 테스트 / space 실제 저장)
+*&---------------------------------------------------------------------*
+FORM call_bapi USING    iv_test TYPE c
+               CHANGING cs_data TYPE ty_data
+                        cv_ok   TYPE c.
+  DATA: ls_md    TYPE bapi2075_7,
+        ls_mdb   TYPE bapi2075_7b,
+        lt_ret   TYPE STANDARD TABLE OF bapiret2,
+        ls_ret   TYPE bapiret2,
+        lv_order TYPE aufk-aufnr,
+        lv_test  TYPE c.
+
+  CLEAR cv_ok.
+  lv_test = iv_test.
+
+  ls_md-order       = cs_data-aufnr.         "내부채번이면 공란
+  ls_md-order_type  = cs_data-auart.
+  ls_md-order_name  = cs_data-ktext.
+  ls_md-co_area     = cs_data-kokrs.
+  ls_md-comp_code   = cs_data-bukrs.
+  ls_md-bus_area    = cs_data-gsber.
+  ls_md-profit_ctr  = cs_data-prctr.
+  ls_mdb-objectclass = cs_data-scope.
+  ls_mdb-statistical = cs_data-astkz.       "X = 통계 오더
+
+  CALL FUNCTION 'BAPI_INTERNALORDER_CREATE'
+    EXPORTING
+      i_master_data = ls_md
+      i_master_datb = ls_mdb
+      testrun       = lv_test
+    IMPORTING
+      orderid       = lv_order
+    TABLES
+      return        = lt_ret.
+
+  cv_ok = 'X'.
+  LOOP AT lt_ret INTO ls_ret WHERE type = 'E' OR type = 'A'.
+    CLEAR cv_ok.
+    cs_data-msg = ls_ret-message.
+    EXIT.
+  ENDLOOP.
+
+  IF lv_test = 'X' OR cv_ok IS INITIAL.
+    CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+  ELSE.
+    CALL FUNCTION 'BAPI_TRANSACTION_COMMIT'
+      EXPORTING
+        wait = 'X'.
+    IF lv_order IS NOT INITIAL.
+      cs_data-aufnr = lv_order.              "생성된 오더번호
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& ALV
+*&---------------------------------------------------------------------*
+FORM display_alv.
+  DATA: ls_data  TYPE ty_data,
+        lv_tot   TYPE i,
+        lv_red   TYPE i,
+        lv_c1    TYPE c LENGTH 10,
+        lv_c2    TYPE c LENGTH 10,
+        lv_title TYPE lvc_title,
+        lv_repid TYPE sy-repid.
+
+  LOOP AT gt_data INTO ls_data.
+    lv_tot = lv_tot + 1.
+    IF ls_data-light = gc_red.
+      lv_red = lv_red + 1.
+    ENDIF.
+  ENDLOOP.
+  WRITE lv_tot TO lv_c1 LEFT-JUSTIFIED.
+  WRITE lv_red TO lv_c2 LEFT-JUSTIFIED.
+  CONCATENATE '인터널 오더 업로드 - 전체' lv_c1 '건 / 오류' lv_c2
+              '건  (모두 초록이면 저장 버튼)' INTO lv_title SEPARATED BY space.
+
+  PERFORM build_fcat.
+  gs_layo-zebra             = 'X'.
+  gs_layo-colwidth_optimize = 'X'.
+  gs_layo-lights_fieldname  = 'LIGHT'.
+
+  lv_repid = sy-repid.
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_callback_program       = lv_repid
+      i_callback_pf_status_set = 'PF_STATUS'
+      i_callback_user_command  = 'USER_COMMAND'
+      i_grid_title            = lv_title
+      is_layout               = gs_layo
+      it_fieldcat             = gt_fcat
+    TABLES
+      t_outtab                = gt_data
+    EXCEPTIONS
+      OTHERS                  = 1.
+ENDFORM.
+
+FORM build_fcat.
+  REFRESH gt_fcat.
+  PERFORM add_fc USING 'ROWNO' ''     ''      '엑셀행' 'X'.
+  PERFORM add_fc USING 'BUKRS' 'AUFK' 'BUKRS' ''       'X'.
+  PERFORM add_fc USING 'KOKRS' 'AUFK' 'KOKRS' ''       ' '.
+  PERFORM add_fc USING 'GSBER' 'AUFK' 'GSBER' ''       ' '.
+  PERFORM add_fc USING 'AUART' 'AUFK' 'AUART' ''       ' '.
+  PERFORM add_fc USING 'AUFNR' 'AUFK' 'AUFNR' ''       'X'.
+  PERFORM add_fc USING 'KTEXT' 'AUFK' 'KTEXT' ''       ' '.
+  PERFORM add_fc USING 'SCOPE' 'AUFK' 'SCOPE' ''       ' '.
+  PERFORM add_fc USING 'PRCTR' 'AUFK' 'PRCTR' ''       ' '.
+  PERFORM add_fc USING 'ASTKZ' ''     ''      '통계용' ' '.
+  PERFORM add_fc USING 'MSG'   ''     ''      '메시지' ' '.
+ENDFORM.
+
+FORM add_fc USING iv_field TYPE c
+                  iv_rtab  TYPE c
+                  iv_rfld  TYPE c
+                  iv_text  TYPE c
+                  iv_key   TYPE c.
+  DATA ls_fc TYPE slis_fieldcat_alv.
+
+  ls_fc-fieldname     = iv_field.
+  ls_fc-ref_tabname   = iv_rtab.
+  ls_fc-ref_fieldname = iv_rfld.
+  ls_fc-key           = iv_key.
+  IF iv_text IS NOT INITIAL.
+    ls_fc-seltext_s = iv_text.
+    ls_fc-seltext_m = iv_text.
+    ls_fc-seltext_l = iv_text.
+    ls_fc-ddictxt   = 'L'.
+  ENDIF.
+  IF iv_field = 'MSG'.
+    ls_fc-outputlen = 60.
+  ENDIF.
+  APPEND ls_fc TO gt_fcat.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& GUI Status: ZCCTR_UPLOAD01 의 ZSTANDARD (기능코드 ZSAVE = 저장) 공용
+*&---------------------------------------------------------------------*
+FORM pf_status USING rt_extab TYPE slis_t_extab.
+  DELETE rt_extab WHERE fcode = 'ZSAVE'.     "ALV 가 저장을 숨기지 않도록
+  SET PF-STATUS 'ZSTANDARD' OF PROGRAM 'ZCCTR_UPLOAD01' EXCLUDING rt_extab.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& ALV 사용자 명령: 저장 버튼(ZSAVE)
+*&---------------------------------------------------------------------*
+FORM user_command USING r_ucomm     LIKE sy-ucomm
+                        rs_selfield TYPE slis_selfield.
+  CASE r_ucomm.
+    WHEN 'ZSAVE' OR '&DATA_SAVE'.
+      PERFORM save_data.
+      rs_selfield-refresh    = 'X'.
+      rs_selfield-row_stable = 'X'.
+      rs_selfield-col_stable = 'X'.
+  ENDCASE.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 저장: 미저장 행이 모두 초록일 때만, 행 단위 커밋
+*&---------------------------------------------------------------------*
+FORM save_data.
+  DATA: ls_data TYPE ty_data,
+        lv_idx  TYPE i,
+        lv_todo TYPE i,
+        lv_red  TYPE i,
+        lv_okc  TYPE i,
+        lv_errc TYPE i,
+        lv_ok   TYPE c,
+        lv_ans  TYPE c,
+        lv_c1   TYPE c LENGTH 10,
+        lv_c2   TYPE c LENGTH 10,
+        lv_ord  TYPE c LENGTH 12,
+        lv_q    TYPE c LENGTH 200,
+        lv_m    TYPE c LENGTH 200.
+
+  LOOP AT gt_data INTO ls_data WHERE done = space.
+    lv_todo = lv_todo + 1.
+    IF ls_data-light <> gc_grn.
+      lv_red = lv_red + 1.
+    ENDIF.
+  ENDLOOP.
+
+  IF lv_todo = 0.
+    MESSAGE '저장할 행이 없습니다. 모두 처리됐습니다.' TYPE 'S'.
+    RETURN.
+  ENDIF.
+  IF lv_red > 0.
+    MESSAGE '신호등이 모두 초록일 때만 저장됩니다. 빨간 행을 고쳐 다시 업로드하세요.'
+            TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ENDIF.
+
+  WRITE lv_todo TO lv_c1 LEFT-JUSTIFIED.
+  CONCATENATE lv_c1 '건의 인터널 오더를 생성합니다. 진행할까요?' INTO lv_q SEPARATED BY space.
+  CALL FUNCTION 'POPUP_TO_CONFIRM'
+    EXPORTING
+      titlebar              = '인터널 오더 저장'
+      text_question         = lv_q
+      display_cancel_button = space
+    IMPORTING
+      answer                = lv_ans
+    EXCEPTIONS
+      OTHERS                = 1.
+  IF lv_ans <> '1'.
+    RETURN.
+  ENDIF.
+
+  LOOP AT gt_data INTO ls_data WHERE done = space.
+    lv_idx = sy-tabix.
+
+    PERFORM call_bapi USING space CHANGING ls_data lv_ok.
+
+    IF lv_ok = 'X'.
+      ls_data-done  = 'X'.
+      ls_data-light = gc_grn.
+      CALL FUNCTION 'CONVERSION_EXIT_ALPHA_OUTPUT'
+        EXPORTING input  = ls_data-aufnr
+        IMPORTING output = lv_ord.
+      CONCATENATE '생성 완료 - 오더' lv_ord INTO ls_data-msg SEPARATED BY space.
+      lv_okc = lv_okc + 1.
+    ELSE.
+      ls_data-light = gc_red.
+      lv_errc = lv_errc + 1.
+    ENDIF.
+    MODIFY gt_data FROM ls_data INDEX lv_idx.
+  ENDLOOP.
+
+  WRITE lv_okc  TO lv_c1 LEFT-JUSTIFIED.
+  WRITE lv_errc TO lv_c2 LEFT-JUSTIFIED.
+  CONCATENATE '저장 완료' lv_c1 '건 / 오류' lv_c2 '건' INTO lv_m SEPARATED BY space.
+  IF lv_errc > 0.
+    MESSAGE lv_m TYPE 'S' DISPLAY LIKE 'E'.
+  ELSE.
+    MESSAGE lv_m TYPE 'S'.
+  ENDIF.
+ENDFORM.
