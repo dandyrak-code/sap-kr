@@ -1,0 +1,152 @@
+/* =====================================================================================
+   [이마트] FAGLGA35 (New GL 실제 배부, PCA 배부) 사이클 → 계정SET → 계정 추출 SQL
+   환경 : S/4HANA (DB02 / DBACOCKPIT SQL Editor)
+   기준 : 클라이언트 '100'(현장 확인 후 치환) / 회사코드 '1000' / 사이클 테이블 TAB 'FAGLFLEXT'
+          → Q0 결과로 TAB 값이 다르면 'FAGLFLEXT' 를 일괄 치환
+   테이블: T811C 사이클헤더 / T811S 세그먼트 / T811K 세그먼트 기준값(필드·SET·범위) / T811L 텍스트
+          SETHEADER·SETHEADERT·SETNODE·SETLEAF 그룹 / SKA1·SKAT 계정 / T001 회사코드
+   실행 : Q0 → Q1 → Q2 순서로 한 문장씩 실행
+   ===================================================================================== */
+
+
+/* -------------------------------------------------------------------------------------
+   [Q0] 사이클 테이블(TAB) 확인 : FAGLGA35 사이클이 어느 TAB 로 저장돼 있는지
+        보통 FAGLFLEXT(리딩원장 0L). 고객 전용 원장 테이블(ZZ..T)이면 그 값으로 치환
+   ------------------------------------------------------------------------------------- */
+SELECT c.tab, COUNT(*) AS cycle_cnt, MIN(c.cycle) AS sample_from, MAX(c.cycle) AS sample_to
+  FROM t811c c
+ WHERE c.mandt = '100'
+ GROUP BY c.tab
+ ORDER BY c.tab;
+
+
+/* -------------------------------------------------------------------------------------
+   [Q1] 사이클 · 세그먼트 · 계정 SET 목록 (전개 전, 설정 그대로)
+        ROLE : SenderSet(송신 계정) / ReceiverSet / SenderControlSet ... (T811K.SETKIND)
+   ------------------------------------------------------------------------------------- */
+SELECT c.cycle,
+       ct.txt                         AS cycle_text,
+       c.sdate, c.edate,
+       s.seqnr, s.name                AS seg_name, st.txt AS seg_text,
+       CASE k.setkind WHEN '0' THEN 'CycleSet'         WHEN '1' THEN 'SenderControlSet'
+                      WHEN '2' THEN 'SenderSet'        WHEN '3' THEN 'ReceiverSet'
+                      WHEN '4' THEN 'ReceiverControlSet' WHEN '5' THEN 'CycleSenderControlSet'
+                      ELSE k.setkind END AS role,
+       k.field,
+       k.setname, k.setid, sht.descript AS set_text,
+       k.valmin, k.valmax,
+       s.asacc                        AS assess_acct          /* 세그먼트 배부계정 */
+  FROM t811c c
+  JOIN t811s s        ON s.mandt = c.mandt AND s.tab = c.tab AND s.cycle = c.cycle AND s.sdate = c.sdate
+  JOIN t811k k        ON k.mandt = s.mandt AND k.tab = s.tab AND k.cycle = s.cycle AND k.sdate = s.sdate
+                     AND k.seqnr = s.seqnr
+  LEFT JOIN t811l ct  ON ct.mandt = c.mandt AND ct.tab = c.tab AND ct.cycle = c.cycle AND ct.sdate = c.sdate
+                     AND ct.seqnr = '0000' AND ct.langu = '3'
+  LEFT JOIN t811l st  ON st.mandt = s.mandt AND st.tab = s.tab AND st.cycle = s.cycle AND st.sdate = s.sdate
+                     AND st.seqnr = s.seqnr AND st.langu = '3'
+  LEFT JOIN setheadert sht ON sht.mandt = k.mandt AND sht.langu = '3' AND sht.setname = k.setname
+                          AND sht.setclass = LEFT(k.setid, 4)
+                          AND sht.subclass = RTRIM(SUBSTRING(k.setid, 5, 12))
+ WHERE c.mandt = '100'
+   AND c.tab   = 'FAGLFLEXT'
+   AND k.field IN ('RACCT', 'HKONT', 'SAKNR', 'KSTAR')       /* 계정 필드만 */
+/* AND c.edate >= TO_VARCHAR(CURRENT_DATE, 'YYYYMMDD') */     /* 현재 유효 사이클만 */
+ ORDER BY c.cycle, c.sdate, s.seqnr, k.setkind, k.pos;
+
+
+/* -------------------------------------------------------------------------------------
+   [Q2] 사이클 · 세그먼트 · 계정 SET · 계정 (SET을 하위 2단계까지 전개해 실제 계정으로 펼침)
+        SRC_TYPE : SET(그룹 전개) / RANGE(범위·단일값 직접 입력) / ASACC(세그먼트 배부계정)
+        SAKNR 이 비어 있으면 = SET/범위 값이 계정과목표에 존재하지 않음 → 점검 대상
+   ------------------------------------------------------------------------------------- */
+SELECT c.cycle,
+       ct.txt                         AS cycle_text,
+       c.sdate, c.edate,
+       s.seqnr, s.name                AS seg_name, st.txt AS seg_text,
+       v.role,
+       v.src_type,
+       v.setname,
+       v.set_cls,
+       v.set_lvl,                                            /* 0=직속, 1·2=하위그룹 */
+       v.vfrom, v.vto,
+       a.saknr,
+       x.txt50                        AS acct_text
+  FROM t811c c
+  JOIN t811s s        ON s.mandt = c.mandt AND s.tab = c.tab AND s.cycle = c.cycle AND s.sdate = c.sdate
+  LEFT JOIN t811l ct  ON ct.mandt = c.mandt AND ct.tab = c.tab AND ct.cycle = c.cycle AND ct.sdate = c.sdate
+                     AND ct.seqnr = '0000' AND ct.langu = '3'
+  LEFT JOIN t811l st  ON st.mandt = s.mandt AND st.tab = s.tab AND st.cycle = s.cycle AND st.sdate = s.sdate
+                     AND st.seqnr = s.seqnr AND st.langu = '3'
+  JOIN (
+        /* ── (1) SET 으로 지정된 계정 → 그룹 전개 ── */
+        SELECT k.tab, k.cycle, k.sdate, k.seqnr,
+               CASE k.setkind WHEN '2' THEN 'SenderSet' WHEN '3' THEN 'ReceiverSet'
+                              WHEN '1' THEN 'SenderControlSet' WHEN '4' THEN 'ReceiverControlSet'
+                              WHEN '0' THEN 'CycleSet' ELSE k.setkind END AS role,
+               'SET' AS src_type, k.setname, sx.root_cls AS set_cls, sx.lvl AS set_lvl,
+               sx.vfrom, CASE WHEN sx.vto = '' THEN sx.vfrom ELSE sx.vto END AS vto
+          FROM t811k k
+          JOIN (
+                /* 레벨0 */
+                SELECT l.setclass AS root_cls, l.subclass AS root_sub, l.setname AS root_name,
+                       0 AS lvl, l.valfrom AS vfrom, l.valto AS vto
+                  FROM setleaf l
+                 WHERE l.mandt = '100' AND l.valsign = 'I'
+                   AND l.setname IN (SELECT setname FROM t811k
+                                      WHERE mandt = '100' AND tab = 'FAGLFLEXT' AND setname <> '')
+                UNION ALL
+                /* 레벨1 */
+                SELECT n.setclass, n.subclass, n.setname, 1, l.valfrom, l.valto
+                  FROM setnode n
+                  JOIN setleaf l ON l.mandt = n.mandt AND l.setclass = n.subsetcls
+                                AND l.subclass = n.subsetscls AND l.setname = n.subsetname
+                 WHERE n.mandt = '100' AND l.valsign = 'I'
+                   AND n.setname IN (SELECT setname FROM t811k
+                                      WHERE mandt = '100' AND tab = 'FAGLFLEXT' AND setname <> '')
+                UNION ALL
+                /* 레벨2 */
+                SELECT n1.setclass, n1.subclass, n1.setname, 2, l.valfrom, l.valto
+                  FROM setnode n1
+                  JOIN setnode n2 ON n2.mandt = n1.mandt AND n2.setclass = n1.subsetcls
+                                 AND n2.subclass = n1.subsetscls AND n2.setname = n1.subsetname
+                  JOIN setleaf l  ON l.mandt = n2.mandt AND l.setclass = n2.subsetcls
+                                 AND l.subclass = n2.subsetscls AND l.setname = n2.subsetname
+                 WHERE n1.mandt = '100' AND l.valsign = 'I'
+                   AND n1.setname IN (SELECT setname FROM t811k
+                                       WHERE mandt = '100' AND tab = 'FAGLFLEXT' AND setname <> '')
+               ) sx ON sx.root_name = k.setname
+                   AND (k.setid = ''
+                        OR (sx.root_cls = LEFT(k.setid, 4)
+                            AND sx.root_sub = RTRIM(SUBSTRING(k.setid, 5, 12))))
+         WHERE k.mandt = '100' AND k.tab = 'FAGLFLEXT'
+           AND k.field IN ('RACCT', 'HKONT', 'SAKNR', 'KSTAR')
+           AND k.setname <> ''
+        UNION ALL
+        /* ── (2) 범위·단일값으로 직접 입력된 계정 ── */
+        SELECT k.tab, k.cycle, k.sdate, k.seqnr,
+               CASE k.setkind WHEN '2' THEN 'SenderSet' WHEN '3' THEN 'ReceiverSet'
+                              WHEN '1' THEN 'SenderControlSet' WHEN '4' THEN 'ReceiverControlSet'
+                              WHEN '0' THEN 'CycleSet' ELSE k.setkind END,
+               'RANGE', '', '', NULL,
+               k.valmin, CASE WHEN k.valmax = '' THEN k.valmin ELSE k.valmax END
+          FROM t811k k
+         WHERE k.mandt = '100' AND k.tab = 'FAGLFLEXT'
+           AND k.field IN ('RACCT', 'HKONT', 'SAKNR', 'KSTAR')
+           AND k.setname = '' AND k.valmin <> ''
+        UNION ALL
+        /* ── (3) 세그먼트 배부계정 (Assessment account) ── */
+        SELECT s2.tab, s2.cycle, s2.sdate, s2.seqnr,
+               'AssessmentAcct', 'ASACC', '', '', NULL, s2.asacc, s2.asacc
+          FROM t811s s2
+         WHERE s2.mandt = '100' AND s2.tab = 'FAGLFLEXT' AND s2.asacc <> ''
+       ) v ON v.tab = s.tab AND v.cycle = s.cycle AND v.sdate = s.sdate AND v.seqnr = s.seqnr
+  LEFT JOIN ska1 a    ON a.mandt = '100'
+                     AND a.ktopl = (SELECT ktopl FROM t001 WHERE mandt = '100' AND bukrs = '1000')
+                     AND a.saknr >= v.vfrom AND a.saknr <= v.vto
+  LEFT JOIN skat x    ON x.mandt = a.mandt AND x.spras = '3' AND x.ktopl = a.ktopl AND x.saknr = a.saknr
+ WHERE c.mandt = '100'
+   AND c.tab   = 'FAGLFLEXT'
+/* AND c.edate >= TO_VARCHAR(CURRENT_DATE, 'YYYYMMDD') */     /* 현재 유효 사이클만 */
+/* AND v.role = 'SenderSet' */                                /* 송신 계정만 */
+/* AND a.saknr IS NULL */                                     /* 계정과목표에 없는 값만 */
+ ORDER BY c.cycle, c.sdate, s.seqnr, v.role, v.setname, a.saknr;
