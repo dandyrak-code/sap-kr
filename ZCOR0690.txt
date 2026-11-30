@@ -1,0 +1,851 @@
+*&---------------------------------------------------------------------*
+*& Report ZCOR0690
+*&---------------------------------------------------------------------*
+*& 전표 상세조회 리포트 - ECC 버전 (BSIS 기반, 비용계정 전용)
+*&
+*& - 대상   : SAP ECC 6.0 (Classic ABAP 문법)
+*&            Z 사전객체 / 화면 / GUI Status / 메시지클래스 / 텍스트요소 없음
+*&            → SE38 에 소스만 붙여넣고 활성화하면 동작
+*& - 원본   : ZRCO0700 (S/4HANA, ACDOCA) 의 ECC 버전
+*& - 전제   : 비용계정만 조회 → BSIS 만 읽음 (BSAS 미조회)
+*&            미결관리 계정은 반제 시 항목이 BSAS 로 옮겨져 BSIS 에서 빠지고,
+*&            개별항목 조회(XKRES) 미설정 계정은 BSIS 에 항목이 없음
+*&            → 실행 시 SKB1 을 점검해 해당 계정이 범위에 있으면 경고(조회는 진행)
+*& - 기본   : 전표 라인 단위. BSIS ⋈ BKPF
+*&            BKPF : 전표유형 / 헤더텍스트 / 입력자ID / 입력일 / 입력시간 / 통화
+*&            금액 = DMBTR(현지통화), 대변(SHKZG = 'H')은 마이너스
+*& - 계정별 조회 체크 : BKPF 조인 없이 계정 + 코스트센터 + WBS + 오더 별 금액 합계
+*&            (선택한 전기기간 전체 합계, DB 에서 SUM / GROUP BY)
+*& - 텍스트 : 계정명(SKAT) / 코스트센터명(CSKT) / WBS명(PRPS) / 오더명(AUFK)
+*& - 핫스팟 : 전표번호→FB03, 계정→FS00, 코스트센터→KS03, 오더→KO03,
+*&            WBS→CJ03, 금액→FAGLB03(New GL) / FS10N(Classic GL)
+*& - 레이아웃 저장 : 전표 라인 / 계정별 조회를 따로 저장
+*& - 적요(SGTXT) : 전표 라인 모드에서 최초 실행 시 숨김 → [레이아웃 변경]에서 표시
+*& - ※ 기능영역(BSIS-FKBER)이 없는 ECC 패치 수준이면 FKBER 가 나오는 줄을
+*&     지우면 됨 (ty_line / ty_alv / SELECT / build_fcat 4곳)
+*&---------------------------------------------------------------------*
+*& 변경 이력
+*& v1.0  2026-11-30  최초 작성 (ZRCO0700 v1.1 의 ECC 버전, 자재 컬럼 제외)
+*&---------------------------------------------------------------------*
+REPORT zcor0690.
+
+TABLES: bsis, prps.
+
+*----------------------------------------------------------------------*
+* 타입
+*----------------------------------------------------------------------*
+TYPES: BEGIN OF ty_line,                     "전표 라인 (SELECT 필드 순서)
+         bukrs TYPE bsis-bukrs,
+         gjahr TYPE bsis-gjahr,
+         belnr TYPE bsis-belnr,
+         buzei TYPE bsis-buzei,
+         monat TYPE bsis-monat,
+         budat TYPE bsis-budat,
+         gsber TYPE bsis-gsber,
+         fkber TYPE bsis-fkber,
+         prctr TYPE bsis-prctr,
+         hkont TYPE bsis-hkont,
+         kostl TYPE bsis-kostl,
+         aufnr TYPE bsis-aufnr,
+         projk TYPE bsis-projk,
+         sgtxt TYPE bsis-sgtxt,
+         shkzg TYPE bsis-shkzg,
+         dmbtr TYPE bsis-dmbtr,
+         hwaer TYPE bkpf-hwaer,                "현지통화
+         blart TYPE bkpf-blart,                "전표유형
+         bktxt TYPE bkpf-bktxt,                "헤더텍스트
+         usnam TYPE bkpf-usnam,                "입력자ID
+         cpudt TYPE bkpf-cpudt,                "입력일
+         cputm TYPE bkpf-cputm,                "입력시간
+       END OF ty_line.
+
+TYPES: BEGIN OF ty_acct,                     "계정별 합계 (SELECT 필드 순서)
+         bukrs TYPE bsis-bukrs,
+         hkont TYPE bsis-hkont,
+         kostl TYPE bsis-kostl,
+         projk TYPE bsis-projk,
+         aufnr TYPE bsis-aufnr,
+         shkzg TYPE bsis-shkzg,
+         dmbtr TYPE bsis-dmbtr,
+       END OF ty_acct.
+
+TYPES: BEGIN OF ty_alv,                      "출력 (두 모드 공용)
+         zyearmon TYPE c LENGTH 7,             "년월 YYYY/MM
+         bukrs    TYPE bsis-bukrs,
+         belnr    TYPE bsis-belnr,
+         buzei    TYPE bsis-buzei,
+         budat    TYPE bsis-budat,
+         blart    TYPE bkpf-blart,
+         bktxt    TYPE bkpf-bktxt,
+         usnam    TYPE bkpf-usnam,
+         cpudt    TYPE bkpf-cpudt,
+         cputm    TYPE bkpf-cputm,
+         gsber    TYPE bsis-gsber,
+         fkber    TYPE bsis-fkber,
+         prctr    TYPE bsis-prctr,
+         hkont    TYPE bsis-hkont,
+         txt50    TYPE skat-txt50,             "계정명
+         kostl    TYPE bsis-kostl,
+         ktext    TYPE cskt-ktext,             "코스트센터명
+         aufnr    TYPE bsis-aufnr,
+         otext    TYPE aufk-ktext,             "오더명
+         posid    TYPE prps-posid,             "WBS (외부번호)
+         post1    TYPE prps-post1,             "WBS명
+         sgtxt    TYPE bsis-sgtxt,
+         dmbtr    TYPE bsis-dmbtr,             "금액 (대변 마이너스)
+         waers    TYPE bkpf-hwaer,
+         projk    TYPE bsis-projk,             "WBS 내부번호 (화면 미표시)
+       END OF ty_alv.
+
+TYPES: BEGIN OF ty_key,                      "텍스트 조회 키
+         hkont TYPE bsis-hkont,
+         kostl TYPE bsis-kostl,
+         projk TYPE bsis-projk,
+         aufnr TYPE bsis-aufnr,
+       END OF ty_key.
+
+TYPES: BEGIN OF ty_skat,
+         saknr TYPE skat-saknr,
+         txt50 TYPE skat-txt50,
+       END OF ty_skat.
+
+* 코스트센터 명칭은 유효기간별로 여러 행 → 종료일(DATBI)도 읽어 1행만 남김
+TYPES: BEGIN OF ty_cskt,
+         kostl TYPE cskt-kostl,
+         datbi TYPE cskt-datbi,
+         ktext TYPE cskt-ktext,
+       END OF ty_cskt.
+
+TYPES: BEGIN OF ty_prps,
+         pspnr TYPE prps-pspnr,
+         posid TYPE prps-posid,
+         post1 TYPE prps-post1,
+       END OF ty_prps.
+
+TYPES: BEGIN OF ty_aufk,
+         aufnr TYPE aufk-aufnr,
+         ktext TYPE aufk-ktext,
+       END OF ty_aufk.
+
+TYPES: BEGIN OF ty_skb1,                     "BSIS 누락 가능 계정 점검
+         saknr TYPE skb1-saknr,
+         xopvw TYPE skb1-xopvw,
+         xkres TYPE skb1-xkres,
+       END OF ty_skb1.
+
+*----------------------------------------------------------------------*
+* 전역 데이터
+*----------------------------------------------------------------------*
+DATA: gt_line TYPE STANDARD TABLE OF ty_line,
+      gs_line TYPE ty_line,
+      gt_acct TYPE STANDARD TABLE OF ty_acct,
+      gs_acct TYPE ty_acct,
+      gt_alv  TYPE STANDARD TABLE OF ty_alv,
+      gs_alv  TYPE ty_alv.
+
+DATA: gt_skat TYPE SORTED TABLE OF ty_skat WITH UNIQUE KEY saknr,
+      gt_cskt TYPE SORTED TABLE OF ty_cskt WITH UNIQUE KEY kostl,
+      gt_prps TYPE SORTED TABLE OF ty_prps WITH UNIQUE KEY pspnr,
+      gt_aufk TYPE SORTED TABLE OF ty_aufk WITH UNIQUE KEY aufnr.
+
+DATA: gt_fcat TYPE lvc_t_fcat,
+      gs_fcat TYPE lvc_s_fcat.
+
+DATA: gv_kokrs TYPE tka02-kokrs,             "회사코드의 관리회계영역
+      gv_waers TYPE t001-waers.              "회사코드 통화 (계정별 조회)
+
+DATA: gr_pspnr TYPE RANGE OF prps-pspnr,     "WBS 내부번호 조건
+      gs_pspnr LIKE LINE OF gr_pspnr.
+
+*----------------------------------------------------------------------*
+* 선택화면 (문구는 INITIALIZATION 에서 세팅 → 텍스트요소 불필요)
+*----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b01 WITH FRAME TITLE gv_t01.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c01 FOR FIELD p_bukrs.
+PARAMETERS p_bukrs TYPE bsis-bukrs MEMORY ID buk MODIF ID req.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c02 FOR FIELD p_gjahr.
+PARAMETERS p_gjahr TYPE bsis-gjahr DEFAULT sy-datum(4) MODIF ID req.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c03 FOR FIELD s_monat.
+SELECT-OPTIONS s_monat FOR bsis-monat MODIF ID req.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c04 FOR FIELD s_racct.
+SELECT-OPTIONS s_racct FOR bsis-hkont MODIF ID req.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK b01.
+
+SELECTION-SCREEN BEGIN OF BLOCK b02 WITH FRAME TITLE gv_t02.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c05 FOR FIELD s_rcntr.
+SELECT-OPTIONS s_rcntr FOR bsis-kostl.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c06 FOR FIELD s_aufnr.
+SELECT-OPTIONS s_aufnr FOR bsis-aufnr.
+SELECTION-SCREEN END OF LINE.
+
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(28) gv_c07 FOR FIELD s_posid.
+SELECT-OPTIONS s_posid FOR prps-posid.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK b02.
+
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS p_acct AS CHECKBOX.
+SELECTION-SCREEN COMMENT 3(60) gv_c08 FOR FIELD p_acct.
+SELECTION-SCREEN END OF LINE.
+
+*----------------------------------------------------------------------*
+INITIALIZATION.
+*----------------------------------------------------------------------*
+  gv_t01 = '조회 조건'.
+  gv_t02 = '추가 조건'.
+  gv_c01 = '회사코드'.
+  gv_c02 = '회계연도'.
+  gv_c03 = '전기기간'.
+  gv_c04 = '계정 (비용계정)'.
+  gv_c05 = '코스트센터'.
+  gv_c06 = '오더'.
+  gv_c07 = 'WBS요소'.
+  gv_c08 = '계정별 조회 (계정+코스트센터+WBS+오더별 합계)'.
+
+* 전기기간 기본값 : 1월 ~ 당월
+  CLEAR s_monat.
+  s_monat-sign   = 'I'.
+  s_monat-option = 'BT'.
+  s_monat-low    = '01'.
+  s_monat-high   = sy-datum+4(2).
+  APPEND s_monat.
+
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN OUTPUT.
+*----------------------------------------------------------------------*
+* 필수 항목 * 표시 (실제 점검은 실행 시에만 → 다중선택 버튼 등에서 오류 안 남)
+  LOOP AT SCREEN.
+    IF screen-group1 = 'REQ'.
+      IF screen-name CS 'HIGH'.
+        screen-required = '0'.
+      ELSE.
+        screen-required = '2'.
+      ENDIF.
+      MODIFY SCREEN.
+    ENDIF.
+  ENDLOOP.
+
+*----------------------------------------------------------------------*
+AT SELECTION-SCREEN.
+*----------------------------------------------------------------------*
+* 실행(F8) / 백그라운드 / 인쇄 / 엔터 때만 점검
+  IF sy-ucomm = 'ONLI' OR sy-ucomm = 'SJOB' OR sy-ucomm = 'PRIN'
+  OR sy-ucomm = space.
+    PERFORM check_mandatory.
+    PERFORM check_bukrs.
+    PERFORM check_period.
+  ENDIF.
+* 계정 설정 경고는 실행할 때만 (경고 후 엔터 → 조회 진행)
+  IF sy-ucomm = 'ONLI' OR sy-ucomm = 'SJOB' OR sy-ucomm = 'PRIN'.
+    PERFORM check_account.
+  ENDIF.
+
+*----------------------------------------------------------------------*
+START-OF-SELECTION.
+*----------------------------------------------------------------------*
+  PERFORM convert_wbs.
+  IF p_acct = 'X'.
+    PERFORM select_acct.
+  ELSE.
+    PERFORM select_line.
+  ENDIF.
+  PERFORM select_text.
+  PERFORM fill_text.
+  PERFORM build_fcat.
+  PERFORM display_alv.
+
+*&---------------------------------------------------------------------*
+*& 필수 입력
+*&---------------------------------------------------------------------*
+FORM check_mandatory.
+  IF p_bukrs IS INITIAL.
+    MESSAGE '회사코드를 입력하십시오.' TYPE 'E'.
+  ENDIF.
+  IF p_gjahr IS INITIAL.
+    MESSAGE '회계연도를 입력하십시오.' TYPE 'E'.
+  ENDIF.
+  IF s_monat[] IS INITIAL.
+    MESSAGE '전기기간을 입력하십시오.' TYPE 'E'.
+  ENDIF.
+  IF s_racct[] IS INITIAL.
+    MESSAGE '계정을 입력하십시오.' TYPE 'E'.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 회사코드 존재 + 조회 권한(F_BKPF_BUK, 03)
+*&---------------------------------------------------------------------*
+FORM check_bukrs.
+  DATA: lv_bukrs TYPE t001-bukrs,
+        lv_msg   TYPE string.
+
+  CHECK p_bukrs IS NOT INITIAL.
+
+  SELECT SINGLE bukrs FROM t001 INTO lv_bukrs WHERE bukrs = p_bukrs.
+  IF sy-subrc <> 0.
+    CONCATENATE '회사코드' p_bukrs '이(가) 존재하지 않습니다.'
+           INTO lv_msg SEPARATED BY space.
+    MESSAGE lv_msg TYPE 'E'.
+  ENDIF.
+
+  AUTHORITY-CHECK OBJECT 'F_BKPF_BUK'
+           ID 'BUKRS' FIELD p_bukrs
+           ID 'ACTVT' FIELD '03'.
+  IF sy-subrc <> 0.
+    CONCATENATE '회사코드' p_bukrs '에 대한 조회 권한이 없습니다.'
+           INTO lv_msg SEPARATED BY space.
+    MESSAGE lv_msg TYPE 'E'.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 전기기간 01 ~ 16
+*&---------------------------------------------------------------------*
+FORM check_period.
+  LOOP AT s_monat.
+    IF s_monat-low = '00' OR s_monat-low > '16' OR s_monat-high > '16'.
+      MESSAGE '전기기간은 01 ~ 16 사이로 입력하십시오.' TYPE 'E'.
+    ENDIF.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& BSIS 누락 가능 계정 경고 (SKB1)
+*&   미결관리(XOPVW = X) : 반제된 항목은 BSAS 로 옮겨져 조회되지 않음
+*&   개별항목 조회 미설정(XKRES = 공란) : BSIS 에 항목이 없음
+*&   → 경고만 띄우고 엔터로 진행 가능
+*&---------------------------------------------------------------------*
+FORM check_account.
+  DATA: lt_skb1 TYPE STANDARD TABLE OF ty_skb1,
+        ls_skb1 TYPE ty_skb1,
+        lv_cnt  TYPE i,
+        lv_cnt_c TYPE c LENGTH 10,
+        lv_acct TYPE c LENGTH 10,
+        lv_list TYPE string,
+        lv_msg  TYPE string.
+
+  CHECK p_bukrs IS NOT INITIAL AND s_racct[] IS NOT INITIAL.
+
+  SELECT saknr xopvw xkres FROM skb1 INTO TABLE lt_skb1
+   WHERE bukrs = p_bukrs
+     AND saknr IN s_racct
+     AND ( xopvw = 'X' OR xkres = space ).
+  CHECK lt_skb1 IS NOT INITIAL.
+
+  SORT lt_skb1 BY saknr.
+  DESCRIBE TABLE lt_skb1 LINES lv_cnt.
+  LOOP AT lt_skb1 INTO ls_skb1.
+    IF sy-tabix > 3.
+      EXIT.
+    ENDIF.
+    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_OUTPUT'
+      EXPORTING
+        input  = ls_skb1-saknr
+      IMPORTING
+        output = lv_acct.
+    CONCATENATE lv_list lv_acct INTO lv_list SEPARATED BY space.
+  ENDLOOP.
+  WRITE lv_cnt TO lv_cnt_c LEFT-JUSTIFIED.
+
+  CONCATENATE '미결관리/개별항목조회 미설정 계정' lv_cnt_c '개 포함(BSIS 누락 가능):'
+              lv_list INTO lv_msg SEPARATED BY space.
+  IF lv_cnt > 3.
+    CONCATENATE lv_msg '...' INTO lv_msg SEPARATED BY space.
+  ENDIF.
+  MESSAGE lv_msg TYPE 'W'.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& WBS 외부번호(POSID) → 내부번호(PSPNR) 조건
+*&---------------------------------------------------------------------*
+FORM convert_wbs.
+  DATA: lt_prps TYPE STANDARD TABLE OF ty_prps,
+        ls_prps TYPE ty_prps.
+
+  CLEAR gr_pspnr.
+  CHECK s_posid[] IS NOT INITIAL.
+
+  SELECT pspnr posid post1 FROM prps INTO TABLE lt_prps
+   WHERE posid IN s_posid.
+  IF lt_prps IS INITIAL.
+    MESSAGE '입력한 WBS 요소가 존재하지 않습니다.' TYPE 'S' DISPLAY LIKE 'E'.
+    LEAVE LIST-PROCESSING.
+  ENDIF.
+
+  LOOP AT lt_prps INTO ls_prps.
+    CLEAR gs_pspnr.
+    gs_pspnr-sign   = 'I'.
+    gs_pspnr-option = 'EQ'.
+    gs_pspnr-low    = ls_prps-pspnr.
+    APPEND gs_pspnr TO gr_pspnr.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 전표 라인 조회 : BSIS ⋈ BKPF
+*&   BSIS 키(BUKRS HKONT ...) 앞부분 = 회사코드 + 계정 → 인덱스 사용
+*&   BKPF 는 자기 키(BUKRS BELNR GJAHR)로 조인
+*&---------------------------------------------------------------------*
+FORM select_line.
+  CLEAR: gt_line, gt_alv.
+
+  SELECT a~bukrs a~gjahr a~belnr a~buzei a~monat a~budat a~gsber a~fkber
+         a~prctr a~hkont a~kostl a~aufnr a~projk a~sgtxt a~shkzg a~dmbtr
+         b~hwaer b~blart b~bktxt b~usnam b~cpudt b~cputm
+    FROM bsis AS a
+    INNER JOIN bkpf AS b
+      ON  b~bukrs = a~bukrs
+      AND b~belnr = a~belnr
+      AND b~gjahr = a~gjahr
+    INTO TABLE gt_line
+   WHERE a~bukrs  = p_bukrs
+     AND a~hkont  IN s_racct
+     AND a~gjahr  = p_gjahr
+     AND a~monat  IN s_monat
+     AND a~kostl  IN s_rcntr
+     AND a~aufnr  IN s_aufnr
+     AND a~projk  IN gr_pspnr.
+
+  IF gt_line IS INITIAL.
+    MESSAGE '조회 조건에 해당하는 데이터가 없습니다.' TYPE 'S' DISPLAY LIKE 'E'.
+    LEAVE LIST-PROCESSING.
+  ENDIF.
+
+  SORT gt_line BY monat belnr buzei.
+
+  LOOP AT gt_line INTO gs_line.
+    CLEAR gs_alv.
+    MOVE-CORRESPONDING gs_line TO gs_alv.
+    gs_alv-waers = gs_line-hwaer.
+    IF gs_line-shkzg = 'H'.                    "대변 → 마이너스
+      gs_alv-dmbtr = - gs_line-dmbtr.
+    ENDIF.
+    CONCATENATE gs_line-gjahr '/' gs_line-monat INTO gs_alv-zyearmon.
+    APPEND gs_alv TO gt_alv.
+  ENDLOOP.
+  FREE gt_line.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 계정별 조회 : 계정 + 코스트센터 + WBS + 오더 별 합계 (BKPF 조인 없음)
+*&   DB 에서 차대구분별 합계 → 부호 반영 후 COLLECT 로 순액
+*&---------------------------------------------------------------------*
+FORM select_acct.
+  CLEAR: gt_acct, gt_alv, gv_waers.
+
+  SELECT SINGLE waers FROM t001 INTO gv_waers WHERE bukrs = p_bukrs.
+
+  SELECT bukrs hkont kostl projk aufnr shkzg SUM( dmbtr )
+    FROM bsis
+    INTO TABLE gt_acct
+   WHERE bukrs  = p_bukrs
+     AND hkont  IN s_racct
+     AND gjahr  = p_gjahr
+     AND monat  IN s_monat
+     AND kostl  IN s_rcntr
+     AND aufnr  IN s_aufnr
+     AND projk  IN gr_pspnr
+   GROUP BY bukrs hkont kostl projk aufnr shkzg.
+
+  IF gt_acct IS INITIAL.
+    MESSAGE '조회 조건에 해당하는 데이터가 없습니다.' TYPE 'S' DISPLAY LIKE 'E'.
+    LEAVE LIST-PROCESSING.
+  ENDIF.
+
+  LOOP AT gt_acct INTO gs_acct.
+    CLEAR gs_alv.
+    gs_alv-bukrs = gs_acct-bukrs.
+    gs_alv-hkont = gs_acct-hkont.
+    gs_alv-kostl = gs_acct-kostl.
+    gs_alv-projk = gs_acct-projk.
+    gs_alv-aufnr = gs_acct-aufnr.
+    gs_alv-waers = gv_waers.
+    IF gs_acct-shkzg = 'H'.
+      gs_alv-dmbtr = - gs_acct-dmbtr.
+    ELSE.
+      gs_alv-dmbtr = gs_acct-dmbtr.
+    ENDIF.
+    COLLECT gs_alv INTO gt_alv.               "차변 + 대변 → 1행
+  ENDLOOP.
+  FREE gt_acct.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 텍스트 조회 : 계정명 / 코스트센터명 / WBS / 오더명 (중복 제거 후 FAE)
+*&---------------------------------------------------------------------*
+FORM select_text.
+  DATA: lt_key     TYPE STANDARD TABLE OF ty_key,
+        lt_k       TYPE STANDARD TABLE OF ty_key,
+        ls_key     TYPE ty_key,
+        lt_cskt    TYPE STANDARD TABLE OF ty_cskt,
+        ls_cskt    TYPE ty_cskt,
+        lv_ktopl   TYPE t001-ktopl,
+        lv_keydate TYPE sy-datum.
+
+  CLEAR: gt_skat, gt_cskt, gt_prps, gt_aufk, gv_kokrs.
+
+  SELECT SINGLE ktopl FROM t001  INTO lv_ktopl WHERE bukrs = p_bukrs.
+  SELECT SINGLE kokrs FROM tka02 INTO gv_kokrs WHERE bukrs = p_bukrs.
+
+  LOOP AT gt_alv INTO gs_alv.
+    ls_key-hkont = gs_alv-hkont.
+    ls_key-kostl = gs_alv-kostl.
+    ls_key-projk = gs_alv-projk.
+    ls_key-aufnr = gs_alv-aufnr.
+    APPEND ls_key TO lt_key.
+*   코스트센터명 기준일 = 조회 결과의 가장 늦은 전기일 (전표 라인 모드)
+    IF gs_alv-budat > lv_keydate.
+      lv_keydate = gs_alv-budat.
+    ENDIF.
+  ENDLOOP.
+
+* 계정별 조회는 전기일이 없으므로 회계연도 말일(당해연도면 오늘)
+  IF lv_keydate IS INITIAL.
+    IF p_gjahr = sy-datum(4).
+      lv_keydate = sy-datum.
+    ELSE.
+      CONCATENATE p_gjahr '1231' INTO lv_keydate.
+    ENDIF.
+  ENDIF.
+
+* 계정명
+  lt_k = lt_key.
+  SORT lt_k BY hkont.
+  DELETE ADJACENT DUPLICATES FROM lt_k COMPARING hkont.
+  DELETE lt_k WHERE hkont IS INITIAL.
+  IF lt_k IS NOT INITIAL AND lv_ktopl IS NOT INITIAL.
+    SELECT saknr txt50 FROM skat INTO TABLE gt_skat
+       FOR ALL ENTRIES IN lt_k
+     WHERE spras = sy-langu
+       AND ktopl = lv_ktopl
+       AND saknr = lt_k-hkont.
+  ENDIF.
+
+* 코스트센터명 (시간종속)
+*   기준일에 유효한 명칭을 먼저 쓰고, 기준일 전에 닫힌 코스트센터는 가장 최근 명칭
+  lt_k = lt_key.
+  SORT lt_k BY kostl.
+  DELETE ADJACENT DUPLICATES FROM lt_k COMPARING kostl.
+  DELETE lt_k WHERE kostl IS INITIAL.
+  IF lt_k IS NOT INITIAL AND gv_kokrs IS NOT INITIAL.
+    SELECT kostl datbi ktext FROM cskt INTO TABLE lt_cskt
+       FOR ALL ENTRIES IN lt_k
+     WHERE spras = sy-langu
+       AND kokrs = gv_kokrs
+       AND kostl = lt_k-kostl.
+
+    SORT lt_cskt BY kostl ASCENDING datbi ASCENDING.
+    LOOP AT lt_cskt INTO ls_cskt WHERE datbi >= lv_keydate.
+      INSERT ls_cskt INTO TABLE gt_cskt.     "코스트센터별 첫 행만 들어감
+    ENDLOOP.
+    SORT lt_cskt BY kostl ASCENDING datbi DESCENDING.
+    LOOP AT lt_cskt INTO ls_cskt.
+      INSERT ls_cskt INTO TABLE gt_cskt.     "이미 있으면 무시(sy-subrc 4)
+    ENDLOOP.
+  ENDIF.
+
+* WBS
+  lt_k = lt_key.
+  SORT lt_k BY projk.
+  DELETE ADJACENT DUPLICATES FROM lt_k COMPARING projk.
+  DELETE lt_k WHERE projk IS INITIAL.
+  IF lt_k IS NOT INITIAL.
+    SELECT pspnr posid post1 FROM prps INTO TABLE gt_prps
+       FOR ALL ENTRIES IN lt_k
+     WHERE pspnr = lt_k-projk.
+  ENDIF.
+
+* 오더명
+  lt_k = lt_key.
+  SORT lt_k BY aufnr.
+  DELETE ADJACENT DUPLICATES FROM lt_k COMPARING aufnr.
+  DELETE lt_k WHERE aufnr IS INITIAL.
+  IF lt_k IS NOT INITIAL.
+    SELECT aufnr ktext FROM aufk INTO TABLE gt_aufk
+       FOR ALL ENTRIES IN lt_k
+     WHERE aufnr = lt_k-aufnr.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 텍스트 매핑
+*&---------------------------------------------------------------------*
+FORM fill_text.
+  DATA: ls_skat TYPE ty_skat,
+        ls_cskt TYPE ty_cskt,
+        ls_prps TYPE ty_prps,
+        ls_aufk TYPE ty_aufk.
+  FIELD-SYMBOLS <ls_alv> TYPE ty_alv.
+
+  LOOP AT gt_alv ASSIGNING <ls_alv>.
+    READ TABLE gt_skat INTO ls_skat WITH TABLE KEY saknr = <ls_alv>-hkont.
+    IF sy-subrc = 0.
+      <ls_alv>-txt50 = ls_skat-txt50.
+    ENDIF.
+
+    IF <ls_alv>-kostl IS NOT INITIAL.
+      READ TABLE gt_cskt INTO ls_cskt WITH TABLE KEY kostl = <ls_alv>-kostl.
+      IF sy-subrc = 0.
+        <ls_alv>-ktext = ls_cskt-ktext.
+      ENDIF.
+    ENDIF.
+
+    IF <ls_alv>-projk IS NOT INITIAL.
+      READ TABLE gt_prps INTO ls_prps WITH TABLE KEY pspnr = <ls_alv>-projk.
+      IF sy-subrc = 0.
+        <ls_alv>-posid = ls_prps-posid.
+        <ls_alv>-post1 = ls_prps-post1.
+      ENDIF.
+    ENDIF.
+
+    IF <ls_alv>-aufnr IS NOT INITIAL.
+      READ TABLE gt_aufk INTO ls_aufk WITH TABLE KEY aufnr = <ls_alv>-aufnr.
+      IF sy-subrc = 0.
+        <ls_alv>-otext = ls_aufk-ktext.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+
+  IF p_acct = 'X'.
+    SORT gt_alv BY hkont kostl posid aufnr.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 필드카탈로그 (REF_TABLE/REF_FIELD → ALV 가 변환루틴·편집형식 적용)
+*&---------------------------------------------------------------------*
+FORM build_fcat.
+  CLEAR gt_fcat.
+
+  IF p_acct = 'X'.
+*   계정별 조회 : 계정 + 코스트센터 + WBS + 오더
+    PERFORM add_fcat USING 'BUKRS'  'BSIS'   'BUKRS'  '회사코드'     ' '.
+    PERFORM add_fcat USING 'HKONT'  'BSIS'   'HKONT'  '계정'         'X'.
+    PERFORM add_fcat USING 'TXT50'  'SKAT'   'TXT50'  '계정명'       ' '.
+    PERFORM add_fcat USING 'KOSTL'  'BSIS'   'KOSTL'  '코스트센터'   'X'.
+    PERFORM add_fcat USING 'KTEXT'  'CSKT'   'KTEXT'  '코스트센터명' ' '.
+    PERFORM add_fcat USING 'POSID'  'PRPS'   'POSID'  'WBS'          'X'.
+    PERFORM add_fcat USING 'POST1'  'PRPS'   'POST1'  'WBS명'        ' '.
+    PERFORM add_fcat USING 'AUFNR'  'BSIS'   'AUFNR'  '오더'         'X'.
+    PERFORM add_fcat USING 'OTEXT'  'AUFK'   'KTEXT'  '오더명'       ' '.
+    PERFORM add_fcat USING 'DMBTR'  'BSIS'   'DMBTR'  '금액'         'X'.
+    PERFORM add_fcat USING 'WAERS'  'T001'   'WAERS'  '통화'         ' '.
+  ELSE.
+*   전표 라인 단위
+    PERFORM add_fcat USING 'ZYEARMON' ''     ''       '년월'         ' '.
+    PERFORM add_fcat USING 'BUKRS'  'BSIS'   'BUKRS'  '회사코드'     ' '.
+    PERFORM add_fcat USING 'BELNR'  'BSIS'   'BELNR'  '전표번호'     'X'.
+    PERFORM add_fcat USING 'BUZEI'  'BSIS'   'BUZEI'  '항목'         ' '.
+    PERFORM add_fcat USING 'BUDAT'  'BSIS'   'BUDAT'  '전기일'       ' '.
+    PERFORM add_fcat USING 'BLART'  'BKPF'   'BLART'  '전표유형'     ' '.
+    PERFORM add_fcat USING 'BKTXT'  'BKPF'   'BKTXT'  '헤더텍스트'   ' '.
+    PERFORM add_fcat USING 'USNAM'  'BKPF'   'USNAM'  '입력자ID'     ' '.
+    PERFORM add_fcat USING 'CPUDT'  'BKPF'   'CPUDT'  '입력일'       ' '.
+    PERFORM add_fcat USING 'CPUTM'  'BKPF'   'CPUTM'  '입력시간'     ' '.
+    PERFORM add_fcat USING 'GSBER'  'BSIS'   'GSBER'  '사업영역'     ' '.
+    PERFORM add_fcat USING 'FKBER'  'BSIS'   'FKBER'  '기능영역'     ' '.
+    PERFORM add_fcat USING 'PRCTR'  'BSIS'   'PRCTR'  '손익센터'     ' '.
+    PERFORM add_fcat USING 'HKONT'  'BSIS'   'HKONT'  '계정'         'X'.
+    PERFORM add_fcat USING 'TXT50'  'SKAT'   'TXT50'  '계정명'       ' '.
+    PERFORM add_fcat USING 'KOSTL'  'BSIS'   'KOSTL'  '코스트센터'   'X'.
+    PERFORM add_fcat USING 'KTEXT'  'CSKT'   'KTEXT'  '코스트센터명' ' '.
+    PERFORM add_fcat USING 'AUFNR'  'BSIS'   'AUFNR'  '오더'         'X'.
+    PERFORM add_fcat USING 'OTEXT'  'AUFK'   'KTEXT'  '오더명'       ' '.
+    PERFORM add_fcat USING 'POSID'  'PRPS'   'POSID'  'WBS'          'X'.
+    PERFORM add_fcat USING 'POST1'  'PRPS'   'POST1'  'WBS명'        ' '.
+    PERFORM add_fcat USING 'SGTXT'  'BSIS'   'SGTXT'  '적요'         ' '.
+    PERFORM set_hidden USING 'SGTXT'.        "최초 실행 시 숨김
+    PERFORM add_fcat USING 'DMBTR'  'BSIS'   'DMBTR'  '금액'         'X'.
+    PERFORM add_fcat USING 'WAERS'  'BKPF'   'HWAER'  '통화'         ' '.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 필드카탈로그 1줄 (금액은 통화키 참조 + 합계)
+*&---------------------------------------------------------------------*
+FORM add_fcat USING pv_field   TYPE c
+                    pv_reftab  TYPE c
+                    pv_reffld  TYPE c
+                    pv_text    TYPE c
+                    pv_hotspot TYPE c.
+  CLEAR gs_fcat.
+  gs_fcat-fieldname = pv_field.
+  gs_fcat-ref_table = pv_reftab.
+  gs_fcat-ref_field = pv_reffld.
+  gs_fcat-coltext   = pv_text.
+  gs_fcat-scrtext_s = pv_text.
+  gs_fcat-scrtext_m = pv_text.
+  gs_fcat-scrtext_l = pv_text.
+  gs_fcat-hotspot   = pv_hotspot.
+  IF pv_field = 'DMBTR'.
+    gs_fcat-cfieldname = 'WAERS'.
+    gs_fcat-do_sum     = 'X'.
+  ENDIF.
+  APPEND gs_fcat TO gt_fcat.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 최초 실행 시 숨김 컬럼 (사용자가 [레이아웃 변경]에서 표시·저장 가능)
+*&---------------------------------------------------------------------*
+FORM set_hidden USING pv_field TYPE c.
+  FIELD-SYMBOLS <ls_fcat> TYPE lvc_s_fcat.
+
+  READ TABLE gt_fcat ASSIGNING <ls_fcat> WITH KEY fieldname = pv_field.
+  IF sy-subrc = 0.
+    <ls_fcat>-no_out = 'X'.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& ALV 표시 (표준 툴바 → GUI Status 불필요, 백그라운드는 리스트 출력)
+*&---------------------------------------------------------------------*
+FORM display_alv.
+  DATA: ls_layout  TYPE lvc_s_layo,
+        ls_variant TYPE disvariant,
+        lv_repid   TYPE sy-repid,
+        lv_title   TYPE lvc_title,
+        lv_cnt     TYPE i,
+        lv_cnt_c   TYPE c LENGTH 12.
+
+  lv_repid = sy-repid.
+
+  ls_layout-zebra      = 'X'.
+  ls_layout-cwidth_opt = 'X'.
+  ls_layout-sel_mode   = 'A'.
+
+* 레이아웃 저장 : 두 모드의 컬럼이 달라 따로 저장
+  ls_variant-report = lv_repid.
+  IF p_acct = 'X'.
+    ls_variant-handle = 'ACCT'.
+  ELSE.
+    ls_variant-handle = 'LINE'.
+  ENDIF.
+
+  DESCRIBE TABLE gt_alv LINES lv_cnt.
+  WRITE lv_cnt TO lv_cnt_c LEFT-JUSTIFIED.
+  IF p_acct = 'X'.
+    CONCATENATE '계정별 조회 (계정+코스트센터+WBS+오더) :' lv_cnt_c '건'
+           INTO lv_title SEPARATED BY space.
+  ELSE.
+    CONCATENATE '전표 라인 단위 조회 :' lv_cnt_c '건'
+           INTO lv_title SEPARATED BY space.
+  ENDIF.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY_LVC'
+    EXPORTING
+      i_callback_program      = lv_repid
+      i_callback_user_command = 'USER_COMMAND'
+      i_grid_title            = lv_title
+      is_layout_lvc           = ls_layout
+      it_fieldcat_lvc         = gt_fcat
+      i_save                  = 'A'
+      is_variant              = ls_variant
+    TABLES
+      t_outtab                = gt_alv
+    EXCEPTIONS
+      program_error           = 1
+      OTHERS                  = 2.
+  IF sy-subrc <> 0.
+    MESSAGE 'ALV 표시 중 오류가 발생했습니다.' TYPE 'S' DISPLAY LIKE 'E'.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 핫스팟 (값은 내부형식 그대로 넘김)
+*&---------------------------------------------------------------------*
+FORM user_command USING r_ucomm     LIKE sy-ucomm
+                        rs_selfield TYPE slis_selfield.
+  DATA: ls_alv    TYPE ty_alv,
+        lv_newgl  TYPE fagl_activec-active.
+
+  CHECK r_ucomm = '&IC1'.
+  READ TABLE gt_alv INTO ls_alv INDEX rs_selfield-tabindex.
+  CHECK sy-subrc = 0.
+
+  CASE rs_selfield-fieldname.
+    WHEN 'BELNR'.                                  "전표 → FB03
+      CHECK ls_alv-belnr IS NOT INITIAL.
+      SET PARAMETER ID 'BUK' FIELD ls_alv-bukrs.
+      SET PARAMETER ID 'BLN' FIELD ls_alv-belnr.
+      SET PARAMETER ID 'GJR' FIELD p_gjahr.
+      PERFORM call_tcode USING 'FB03'.
+
+    WHEN 'HKONT'.                                  "계정 → FS00
+      CHECK ls_alv-hkont IS NOT INITIAL.
+      SET PARAMETER ID 'SAK' FIELD ls_alv-hkont.
+      SET PARAMETER ID 'BUK' FIELD ls_alv-bukrs.
+      PERFORM call_tcode USING 'FS00'.
+
+    WHEN 'KOSTL'.                                  "코스트센터 → KS03
+      CHECK ls_alv-kostl IS NOT INITIAL.
+      SET PARAMETER ID 'CAC' FIELD gv_kokrs.
+      SET PARAMETER ID 'KOS' FIELD ls_alv-kostl.
+      PERFORM call_tcode USING 'KS03'.
+
+    WHEN 'AUFNR'.                                  "오더 → KO03
+      CHECK ls_alv-aufnr IS NOT INITIAL.
+      SET PARAMETER ID 'ANR' FIELD ls_alv-aufnr.
+      PERFORM call_tcode USING 'KO03'.
+
+    WHEN 'POSID'.                                  "WBS → CJ03
+      CHECK ls_alv-posid IS NOT INITIAL.
+      SET PARAMETER ID 'PRO' FIELD ls_alv-posid.
+      PERFORM call_tcode USING 'CJ03'.
+
+    WHEN 'DMBTR'.                                  "금액 → 계정 잔액
+      CHECK ls_alv-hkont IS NOT INITIAL.
+      SET PARAMETER ID 'SAK' FIELD ls_alv-hkont.
+      SET PARAMETER ID 'ACC' FIELD ls_alv-hkont.
+      SET PARAMETER ID 'BUK' FIELD ls_alv-bukrs.
+      SET PARAMETER ID 'GJR' FIELD p_gjahr.
+*     New GL 사용 → FAGLB03, Classic GL → FS10N
+      SELECT SINGLE active FROM fagl_activec INTO lv_newgl.
+      IF lv_newgl = 'X'.
+        PERFORM call_tcode USING 'FAGLB03'.
+      ELSE.
+        PERFORM call_tcode USING 'FS10N'.
+      ENDIF.
+  ENDCASE.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& 트랜잭션 호출 (호출 대상 T-Code 권한 체크)
+*&---------------------------------------------------------------------*
+FORM call_tcode USING pv_tcode TYPE c.
+  DATA: lv_tcode TYPE sy-tcode,
+        lv_msg   TYPE string.
+
+  lv_tcode = pv_tcode.
+
+  CALL FUNCTION 'AUTHORITY_CHECK_TCODE'
+    EXPORTING
+      tcode  = lv_tcode
+    EXCEPTIONS
+      ok     = 0
+      not_ok = 2
+      OTHERS = 3.
+  IF sy-subrc <> 0.
+    CONCATENATE '트랜잭션' lv_tcode '실행 권한이 없습니다.'
+           INTO lv_msg SEPARATED BY space.
+    MESSAGE lv_msg TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ENDIF.
+
+  CALL TRANSACTION lv_tcode AND SKIP FIRST SCREEN.
+ENDFORM.
